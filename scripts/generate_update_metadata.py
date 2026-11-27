@@ -24,10 +24,12 @@ SIGNATURE_CONTEXT = b"RustDesk update metadata v1\n"
 def classify_asset(name: str) -> tuple[str, str, str] | None:
     """Map a staged release asset name to (platform, arch, format)."""
     lower = name.lower()
-    if lower.endswith(".msi"):
-        return "windows", "x86_64", "msi"
-    if lower.endswith(".exe"):
-        return "windows", "x86_64", "exe"
+    if lower.endswith(".msi") or lower.endswith(".exe"):
+        if "arm64" in lower or "aarch64" in lower:
+            arch = "aarch64"
+        else:
+            arch = "x86_64"
+        return "windows", arch, lower.rsplit(".", 1)[-1]
     if lower.endswith(".dmg"):
         if "arm64" in lower or "aarch64" in lower:
             arch = "aarch64"

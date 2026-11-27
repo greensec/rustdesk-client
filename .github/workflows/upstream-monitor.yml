@@ -42,11 +42,18 @@ jobs:
             echo "exists=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if gh release view "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # A draft or prerelease under this tag never reaches
+          # /releases/latest, so it must not block a fresh build.
+          stable_state=$(gh release view "$UPSTREAM_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease \
+            --jq 'if .isDraft or .isPrerelease then "unstable" else "stable" end' \
+            2>/dev/null || echo "missing")
+          if [ "$stable_state" = "stable" ]; then
             echo "Release $UPSTREAM_TAG already exists, nothing to do."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No release for $UPSTREAM_TAG yet."
+            echo "No stable release for $UPSTREAM_TAG yet ($stable_state)."
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
