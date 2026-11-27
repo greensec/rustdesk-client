@@ -581,6 +581,14 @@ def apply_update_config(
         "version check GET request",
     )
 
+    # Stale upstream comment: the endpoint is no longer api.rustdesk.com.
+    replace_optional(
+        common_rs,
+        r"// Because the url is always `https://api\.rustdesk\.com/version/latest`\.",
+        "// Because the url is a fixed GitHub API endpoint.",
+        "version check TLS comment",
+    )
+
     # 1.5.x validates that the release page URL lives under a fixed repo.
     replace_optional(
         common_rs,
@@ -632,6 +640,17 @@ def apply_update_config(
         r'if crate::is_custom_client\(\) \{\s*log::info!\("\[root-update\] Custom client detected, skipping stock update\."\);\s*return Ok\(false\);\s*\}\s*',
         "",
         "root update custom client guard",
+    )
+
+    # The macOS offline/dmg verification expects the metadata package_id to
+    # equal the app bundle id on custom clients, while the online path and our
+    # generated metadata both use "rustdesk". Align the offline check so one
+    # metadata document serves every platform.
+    replace_optional(
+        source_dir / "src" / "manual_update.rs",
+        r"let bundle_id = bundle_id\s*\.filter\(\|value\| !value\.is_empty\(\)\)\s*\.ok_or_else\(\|\| anyhow!\(\"client bundle identifier is missing\"\)\)\?;\s*if !is_custom_client && bundle_id == PUBLIC_MACOS_BUNDLE_ID \{\s*return Ok\(crate::update_metadata::PUBLIC_UPDATE_PACKAGE_ID\.to_owned\(\)\);\s*\}\s*Ok\(bundle_id\)",
+        "let _ = (is_custom_client, bundle_id);\n    Ok(crate::update_metadata::PUBLIC_UPDATE_PACKAGE_ID.to_owned())",
+        "offline update package id",
     )
 
     if update_key_id and update_pubkey:
