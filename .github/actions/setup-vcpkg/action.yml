@@ -20,15 +20,25 @@ runs:
       run: |
         set -euo pipefail
 
+        VCPKG_REF="$VCPKG_COMMIT_ID"
+        MANIFEST="$GITHUB_WORKSPACE/rustdesk/vcpkg.json"
+        if [ -f "$MANIFEST" ]; then
+          BASELINE="$(python3 -c "import json; print(json.load(open('$MANIFEST')).get('vcpkg-configuration', {}).get('default-registry', {}).get('baseline', ''))" 2>/dev/null || true)"
+          if [ -n "$BASELINE" ]; then
+            VCPKG_REF="$BASELINE"
+          fi
+        fi
+        echo "Using vcpkg ref: $VCPKG_REF"
+
         if [ -d "$GITHUB_WORKSPACE/vcpkg/.git" ]; then
           cd "$GITHUB_WORKSPACE/vcpkg"
           git fetch origin
-          git checkout "$VCPKG_COMMIT_ID"
+          git checkout "$VCPKG_REF"
         else
           rm -rf "$GITHUB_WORKSPACE/vcpkg"
           git clone https://github.com/microsoft/vcpkg.git "$GITHUB_WORKSPACE/vcpkg"
           cd "$GITHUB_WORKSPACE/vcpkg"
-          git checkout "$VCPKG_COMMIT_ID"
+          git checkout "$VCPKG_REF"
         fi
 
         ./bootstrap-vcpkg.sh
@@ -44,17 +54,25 @@ runs:
       env:
         VCPKG_COMMIT_ID: ${{ inputs.vcpkg_commit_id }}
       run: |
+        $vcpkgRef = $env:VCPKG_COMMIT_ID
+        $manifest = "$env:GITHUB_WORKSPACE\rustdesk\vcpkg.json"
+        if (Test-Path $manifest) {
+          $baseline = (Get-Content $manifest -Raw | ConvertFrom-Json).'vcpkg-configuration'.'default-registry'.baseline
+          if ($baseline) { $vcpkgRef = $baseline }
+        }
+        Write-Host "Using vcpkg ref: $vcpkgRef"
+
         if (Test-Path "$env:GITHUB_WORKSPACE\vcpkg\.git") {
           cd "$env:GITHUB_WORKSPACE\vcpkg"
           git fetch origin
-          git checkout "$env:VCPKG_COMMIT_ID"
+          git checkout $vcpkgRef
         } else {
           if (Test-Path "$env:GITHUB_WORKSPACE\vcpkg") {
             Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\vcpkg"
           }
           git clone https://github.com/microsoft/vcpkg.git "$env:GITHUB_WORKSPACE\vcpkg"
           cd "$env:GITHUB_WORKSPACE\vcpkg"
-          git checkout "$env:VCPKG_COMMIT_ID"
+          git checkout $vcpkgRef
         }
 
         .\bootstrap-vcpkg.bat
