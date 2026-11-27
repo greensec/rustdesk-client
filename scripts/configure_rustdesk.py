@@ -550,11 +550,13 @@ def apply_update_config(
     )
 
     # GitHub's release JSON exposes the release page as html_url, not url.
+    # Must be rename, not alias: the payload carries both keys, and alias
+    # would error out on the duplicate field.
     replace_optional(
         hbb_lib,
         r"(pub struct VersionCheckResponse\s*\{\s*)#\[serde\(default\)\]",
-        r'\1#[serde(default, alias = "html_url")]',
-        "VersionCheckResponse html_url alias",
+        r'\1#[serde(default, rename = "html_url")]',
+        "VersionCheckResponse html_url rename",
     )
 
     # Check the GitHub release instead of skipping branded builds.
