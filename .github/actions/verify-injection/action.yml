@@ -27,6 +27,10 @@ runs:
         grep -R "RENDEZVOUS_SERVERS" rustdesk/libs/hbb_common/src/config.rs
         grep -R "DEFAULT_SETTINGS" rustdesk/libs/hbb_common/src/config.rs
 
+        grep -R "api.github.com/repos" rustdesk/libs/hbb_common/src/lib.rs || true
+        grep -R "html_url" rustdesk/libs/hbb_common/src/lib.rs || true
+        grep -R "api.rustdesk.com/version/latest" rustdesk/libs/hbb_common/src/lib.rs || true
+
         if [ -n "$CLIENT_NAME" ]; then
           grep -R "$CLIENT_NAME" \
             rustdesk/Cargo.toml \

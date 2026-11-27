@@ -51,6 +51,18 @@ inputs:
     description: JSON object of extra RustDesk client settings (injected into DEFAULT_SETTINGS)
     required: false
     default: ""
+  update_repo:
+    description: GitHub repo (owner/name) whose releases the client checks for updates
+    required: false
+    default: ""
+  update_key_id:
+    description: Key id of the trusted update-metadata signing key
+    required: false
+    default: ""
+  update_pubkey:
+    description: Base64-encoded ed25519 public key trusted to sign update metadata
+    required: false
+    default: ""
   target:
     description: Target platform (linux, windows, macos, android)
     required: true
@@ -94,6 +106,9 @@ runs:
         WEBSITE_URL: ${{ inputs.website_url }}
         PRIVACY_URL: ${{ inputs.privacy_url }}
         CLIENT_CONFIG: ${{ inputs.client_config }}
+        UPDATE_REPO: ${{ inputs.update_repo }}
+        UPDATE_KEY_ID: ${{ inputs.update_key_id }}
+        UPDATE_PUBKEY: ${{ inputs.update_pubkey }}
       run: |
         set -euo pipefail
 
@@ -112,6 +127,9 @@ runs:
         [ -n "$WEBSITE_URL" ] && args+=(--website-url "$WEBSITE_URL")
         [ -n "$PRIVACY_URL" ] && args+=(--privacy-url "$PRIVACY_URL")
         [ -n "$CLIENT_CONFIG" ] && args+=(--client-config "$CLIENT_CONFIG")
+        [ -n "$UPDATE_REPO" ] && args+=(--update-repo "$UPDATE_REPO")
+        [ -n "$UPDATE_KEY_ID" ] && args+=(--update-key-id "$UPDATE_KEY_ID")
+        [ -n "$UPDATE_PUBKEY" ] && args+=(--update-pubkey "$UPDATE_PUBKEY")
 
         python3 scripts/configure_rustdesk.py "${args[@]}"
 
@@ -130,6 +148,9 @@ runs:
         WEBSITE_URL: ${{ inputs.website_url }}
         PRIVACY_URL: ${{ inputs.privacy_url }}
         CLIENT_CONFIG: ${{ inputs.client_config }}
+        UPDATE_REPO: ${{ inputs.update_repo }}
+        UPDATE_KEY_ID: ${{ inputs.update_key_id }}
+        UPDATE_PUBKEY: ${{ inputs.update_pubkey }}
       run: |
         $args = @(
           "--source-dir", "rustdesk",
@@ -146,5 +167,8 @@ runs:
         if ($env:WEBSITE_URL -ne "") { $args += @("--website-url", "$env:WEBSITE_URL") }
         if ($env:PRIVACY_URL -ne "") { $args += @("--privacy-url", "$env:PRIVACY_URL") }
         if ($env:CLIENT_CONFIG -ne "") { $args += @("--client-config", "$env:CLIENT_CONFIG") }
+        if ($env:UPDATE_REPO -ne "") { $args += @("--update-repo", "$env:UPDATE_REPO") }
+        if ($env:UPDATE_KEY_ID -ne "") { $args += @("--update-key-id", "$env:UPDATE_KEY_ID") }
+        if ($env:UPDATE_PUBKEY -ne "") { $args += @("--update-pubkey", "$env:UPDATE_PUBKEY") }
 
         python scripts/configure_rustdesk.py @args

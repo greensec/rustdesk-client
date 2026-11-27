@@ -52,8 +52,17 @@ def encode_rustdesk_qr_config(cfg: dict[str, str]) -> str:
 
 
 def latest_release(repo: str) -> dict:
+    # Prefer the newest stable (non-prerelease) release; fall back to any
+    # published release if no stable one exists yet.
     result = subprocess.run(
-        ["gh", "api", f"repos/{repo}/releases", "--jq", "map(select(.draft == false))[0]"],
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/releases",
+            "--jq",
+            "(map(select(.draft == false and .prerelease == false))[0]) "
+            "// (map(select(.draft == false))[0]) // {}",
+        ],
         capture_output=True,
         text=True,
         check=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import pathlib
 import re
@@ -508,6 +509,209 @@ def apply_flutter_titles(source_dir: pathlib.Path, app_name: str, company: str) 
         print(f"Skipped about dialog patching; file not found: {settings_file}")
 
 
+def apply_update_config(
+    source_dir: pathlib.Path,
+    update_repo: str,
+    update_key_id: str,
+    update_pubkey: str,
+) -> None:
+    """Retarget the built-in update check to this repo's GitHub releases.
+
+    Upstream RustDesk disables the whole update path for branded clients
+    (app name != "RustDesk") and pins every URL plus the metadata signing
+    key to rustdesk/rustdesk. The patches below undo the custom-client
+    blocks and repoint the release page, download prefix and trusted key
+    at our own releases. Older refs that lack parts of this machinery are
+    skipped with a warning via replace_optional.
+    """
+    if not update_repo:
+        print("No update repo provided; update config skipped")
+        return
+
+    repo_parts = update_repo.split("/")
+    if len(repo_parts) != 2 or not all(repo_parts):
+        raise ValueError(f"--update-repo must be 'owner/repo', got: {update_repo}")
+    owner, repo = repo_parts
+
+    hbb_lib = source_dir / "libs" / "hbb_common" / "src" / "lib.rs"
+    common_rs = source_dir / "src" / "common.rs"
+    updater_rs = source_dir / "src" / "updater.rs"
+    updater_artifact = source_dir / "src" / "updater" / "artifact.rs"
+    metadata_rs = source_dir / "src" / "update_metadata.rs"
+    flutter_ffi = source_dir / "src" / "flutter_ffi.rs"
+
+    # Version check endpoint: upstream POSTs api.rustdesk.com/version/latest.
+    # GitHub's releases/latest endpoint is GET-only and needs a User-Agent.
+    replace_optional(
+        hbb_lib,
+        r'const URL: &str = "https://api\.rustdesk\.com/version/latest";',
+        f'const URL: &str = "https://api.github.com/repos/{update_repo}/releases/latest";',
+        "version check endpoint",
+    )
+
+    # GitHub's release JSON exposes the release page as html_url, not url.
+    replace_optional(
+        hbb_lib,
+        r"(pub struct VersionCheckResponse\s*\{\s*)#\[serde\(default\)\]",
+        r'\1#[serde(default, alias = "html_url")]',
+        "VersionCheckResponse html_url alias",
+    )
+
+    # Check the GitHub release instead of skipping branded builds.
+    replace_optional(
+        common_rs,
+        r"pub fn check_software_update\(\) \{\s*if is_custom_client\(\) \{\s*return;\s*\}\s*",
+        "pub fn check_software_update() {\n    ",
+        "custom client update check guard",
+    )
+
+    replace_optional(
+        common_rs,
+        r"let \(request, url\) =\s*\n?\s*hbb_common::version_check_request",
+        "let (_request, url) =\n        hbb_common::version_check_request",
+        "version check request binding",
+    )
+
+    replace_optional(
+        common_rs,
+        r"client\.post\(&url\)\.json\(&request\)",
+        'client.get(&url).header(reqwest::header::USER_AGENT, "rustdesk-client")',
+        "version check GET request",
+    )
+
+    # 1.5.x validates that the release page URL lives under a fixed repo.
+    replace_optional(
+        common_rs,
+        r'\["rustdesk", "rustdesk", "releases", "tag",',
+        f'["{owner}", "{repo}", "releases", "tag",',
+        "release id repo path",
+    )
+
+    # Download prefix and asset validation used by the verified updater.
+    replace_optional(
+        updater_artifact,
+        r'"https://github\.com/rustdesk/rustdesk/releases/download/\{release_id\}/"',
+        '"https://github.com/{}/releases/download/{{release_id}}/"'.format(update_repo),
+        "update artifact URL prefix",
+    )
+
+    replace_optional(
+        updater_artifact,
+        r'owner != "rustdesk"\s*\|\|\s*repo != "rustdesk"',
+        f'owner != "{owner}"\n        || repo != "{repo}"',
+        "update download file owner/repo",
+    )
+
+    # 1.4.x style updater builds the asset name from the tag directly.
+    replace_optional(
+        updater_rs,
+        r'"\{\}/rustdesk-\{\}-x86_64\.\{\}"',
+        '"{}/rustdesk-client-{}-windows-x86_64.{}"',
+        "legacy update artifact filename",
+    )
+
+    # Offer the MSI artifact to clients that were installed via MSI.
+    replace_optional(
+        updater_rs,
+        r"crate::platform::is_msi_installed\(\)\? && !crate::is_custom_client\(\)",
+        "crate::platform::is_msi_installed()?",
+        "MSI update format check",
+    )
+    replace_optional(
+        flutter_ffi,
+        r"crate::platform::windows::is_msi_installed\(\)\? && !crate::is_custom_client\(\)",
+        "crate::platform::windows::is_msi_installed()?",
+        "FFI MSI update format check",
+    )
+
+    # macOS root-service auto-update skipped custom clients entirely.
+    replace_optional(
+        updater_rs,
+        r'if crate::is_custom_client\(\) \{\s*log::info!\("\[root-update\] Custom client detected, skipping stock update\."\);\s*return Ok\(false\);\s*\}\s*',
+        "",
+        "root update custom client guard",
+    )
+
+    if update_key_id and update_pubkey:
+        pubkey_bytes = ", ".join(str(b) for b in base64.b64decode(update_pubkey))
+        replace_optional(
+            metadata_rs,
+            r'key_id: "[^"]*"',
+            f'key_id: "{update_key_id}"',
+            "trusted update key id",
+        )
+        replace_optional(
+            metadata_rs,
+            r"public_key:\s*\[[\d,\s]*\]",
+            f"public_key: [\n        {pubkey_bytes},\n    ]",
+            "trusted update public key",
+        )
+    else:
+        print(
+            "Warning: no update key id/pubkey provided; verified auto-update "
+            "will reject our update metadata"
+        )
+
+    # Flutter: upstream hides update UI and the startup check for branded builds.
+    replace_optional(
+        source_dir / "flutter" / "lib" / "common.dart",
+        r"if \(!bind\.isCustomClient\(\)\) \{\s*\n(\s*)platformFFI\.registerEventHandler",
+        r"{\n\1platformFFI.registerEventHandler",
+        "flutter checkUpdate custom client guard",
+    )
+
+    home_page = source_dir / "flutter" / "lib" / "desktop" / "pages" / "desktop_home_page.dart"
+    replace_optional(
+        home_page,
+        r"!bind\.isCustomClient\(\)\s*&&\s*updateUrl\.isNotEmpty\s*&&\s*!isCardClosed\s*&&\s*bind\.mainUriPrefixSync\(\)\.contains\('rustdesk'\)",
+        "updateUrl.isNotEmpty && !isCardClosed",
+        "update card custom client guard",
+    )
+    replace_optional(
+        home_page,
+        r"Uri\.parse\('https://rustdesk\.com/download'\)",
+        "Uri.parse(updateUrl)",
+        "update card download URL",
+    )
+
+    settings_page = source_dir / "flutter" / "lib" / "desktop" / "pages" / "desktop_setting_page.dart"
+    replace_optional(
+        settings_page,
+        r"if \(!isWeb && !bind\.isCustomClient\(\)\)",
+        "if (!isWeb)",
+        "check update option custom client guard",
+    )
+    replace_optional(
+        settings_page,
+        r"bind\.mainIsInstalledDaemon\(prompt: false\) && !bind\.isCustomClient\(\)\)",
+        "bind.mainIsInstalledDaemon(prompt: false))",
+        "auto update option custom client guard",
+    )
+
+    connection_page = source_dir / "flutter" / "lib" / "mobile" / "pages" / "connection_page.dart"
+    replace_optional(
+        connection_page,
+        r"if \(!bind\.isCustomClient\(\) && !isIOS\)",
+        "if (!isIOS)",
+        "mobile update button custom client guard",
+    )
+    replace_optional(
+        connection_page,
+        r"final url = 'https://rustdesk\.com/download';",
+        "final url = updateUrl;",
+        "mobile update download URL",
+    )
+
+    replace_optional(
+        source_dir / "flutter" / "lib" / "mobile" / "pages" / "settings_page.dart",
+        r"if \(!bind\.isCustomClient\(\)\) \{\s*\n(\s*)enhancementsTiles\.add",
+        r"{\n\1enhancementsTiles.add",
+        "mobile check update option guard",
+    )
+
+    print("Update configuration finished")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Inject self-hosted RustDesk server config and optional branding."
@@ -528,6 +732,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--website-url", default="")
     parser.add_argument("--privacy-url", default="")
     parser.add_argument("--client-config", default="")
+    parser.add_argument("--update-repo", default="")
+    parser.add_argument("--update-key-id", default="")
+    parser.add_argument("--update-pubkey", default="")
 
     return parser.parse_args()
 
@@ -554,6 +761,9 @@ def main() -> int:
     website_url = args.website_url.strip()
     privacy_url = args.privacy_url.strip()
     client_config = args.client_config.strip()
+    update_repo = args.update_repo.strip()
+    update_key_id = args.update_key_id.strip()
+    update_pubkey = args.update_pubkey.strip()
 
     try:
         apply_server_config(
@@ -584,6 +794,13 @@ def main() -> int:
         patch_rpm_dependencies(source_dir=source_dir)
 
         apply_flutter_titles(source_dir=source_dir, app_name=app_name, company=company)
+
+        apply_update_config(
+            source_dir=source_dir,
+            update_repo=update_repo,
+            update_key_id=update_key_id,
+            update_pubkey=update_pubkey,
+        )
 
     except Exception as exc:
         print(f"Configuration failed: {exc}", file=sys.stderr)
