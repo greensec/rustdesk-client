@@ -385,6 +385,7 @@ jobs:
             libgstreamer-plugins-base1.0-dev \
             libpam0g-dev \
             libva-dev \
+            libdrm-dev \
             libunwind-dev \
             rpm
 
