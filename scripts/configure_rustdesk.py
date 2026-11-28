@@ -481,9 +481,10 @@ def apply_flutter_titles(source_dir: pathlib.Path, app_name: str, company: str) 
 
         if company:
             # Patch hardcoded copyright in about dialog
-            text = text.replace(
-                "Purslane Ltd.",
-                company,
+            text, _ = re.subn(
+                r"Purslane( Tech Pte\.)? Ltd\.",
+                company.replace("\\", "\\\\"),
+                text,
             )
 
             # Remove the upstream slogan/tagline
