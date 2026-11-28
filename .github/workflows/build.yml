@@ -344,6 +344,7 @@ jobs:
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
           sudo DEBIAN_FRONTEND=noninteractive timeout 1800 apt-get install -y \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+            jq \
             zip \
             unzip \
             git \
