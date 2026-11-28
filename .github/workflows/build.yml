@@ -337,8 +337,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          sudo apt-get update
-          sudo apt-get install -y \
+          # noninteractive avoids debconf prompts (e.g. tzdata) hanging the
+          # step; acquire timeouts + hard cap keep a stalled mirror from
+          # blocking the job for hours.
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+          sudo DEBIAN_FRONTEND=noninteractive timeout 1800 apt-get install -y \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
             zip \
             unzip \
             git \
