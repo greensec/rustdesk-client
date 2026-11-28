@@ -50,7 +50,7 @@ on:
         description: "Build Android packages"
         required: true
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
