@@ -40,12 +40,12 @@ on:
         description: "Build macOS x64 (Intel) package"
         required: true
         type: boolean
-        default: true
+        default: false
       build_macos_arm64:
         description: "Build macOS ARM64 (Apple Silicon) package"
         required: true
         type: boolean
-        default: true
+        default: false
       build_android:
         description: "Build Android packages"
         required: true
