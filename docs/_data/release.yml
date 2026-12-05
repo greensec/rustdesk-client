@@ -19,6 +19,7 @@ assets:
       url: "https://github.com/greensec/rustdesk-client/releases/download/rustdesk-client-1.4.7-78/rustdesk-client-1.4.7-windows-x86_64.exe"
     - name: "rustdesk-client-1.4.7-windows-x86_64.msi"
       url: "https://github.com/greensec/rustdesk-client/releases/download/rustdesk-client-1.4.7-78/rustdesk-client-1.4.7-windows-x86_64.msi"
+  macos:
   android:
     - name: "rustdesk-client-1.4.7-android-arm64-v8a.apk"
       url: "https://github.com/greensec/rustdesk-client/releases/download/rustdesk-client-1.4.7-78/rustdesk-client-1.4.7-android-arm64-v8a.apk"

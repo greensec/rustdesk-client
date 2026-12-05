@@ -69,6 +69,7 @@ env:
   CARGO_EXPAND_VERSION: "1.0.95"
   FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
   BRIDGE_FLUTTER_VERSION: "3.22.3"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
   NDK_VERSION: "r28c"
   CARGO_NDK_VERSION: "3.1.2"
 
@@ -229,6 +230,124 @@ jobs:
         with:
           name: bridge-artifact
           path: bridge-artifact/
+
+  generate_bridge_flutter_3_44:
+    if: ${{ inputs.build_macos_arm64 }}
+    runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-22.04"]' || '["self-hosted", "linux", "x64", "portainer-vps"]') }}
+
+    steps:
+      - name: Checkout RustDesk source
+        shell: bash
+        env:
+          RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+        run: |
+          set -euo pipefail
+
+          git clone --recursive https://github.com/rustdesk/rustdesk.git rustdesk
+          cd rustdesk
+          git checkout "$RUSTDESK_REF"
+          git submodule update --init --recursive
+
+      - name: Install bridge build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            g++ \
+            git \
+            libclang-dev \
+            libgtk-3-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            wget
+
+      - name: Install rustup if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Rust for bridge generation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rustup toolchain install "${{ env.RUST_VERSION }}" --profile minimal --component rustfmt
+          rustup default "${{ env.RUST_VERSION }}"
+
+      - name: Setup Flutter for macOS ARM bridge generation
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
+          cache: true
+
+      - name: Generate Flutter 3.44 bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
+          git config --global --add safe.directory "$FLUTTER_ROOT"
+
+          cd rustdesk
+          if [ ! -f .github/patches/apply_flutter_3.44_source_patches.sh ]; then
+            echo "macOS ARM64 builds require a RustDesk ref containing .github/patches/apply_flutter_3.44_source_patches.sh" >&2
+            exit 1
+          fi
+
+          cargo install cargo-expand --version "${{ env.CARGO_EXPAND_VERSION }}" --locked
+          cargo install flutter_rust_bridge_codegen --version "${{ env.FLUTTER_RUST_BRIDGE_VERSION }}" --features "uuid" --locked
+
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          pushd flutter
+          flutter pub get
+          popd
+
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+          test -f ./src/bridge_generated.rs
+          test -f ./src/bridge_generated.io.rs
+          test -f ./flutter/lib/generated_bridge.dart
+          test -f ./flutter/lib/generated_bridge.freezed.dart
+
+          mkdir -p \
+            ../bridge-artifact-flutter-3.44/src \
+            ../bridge-artifact-flutter-3.44/flutter/lib \
+            ../bridge-artifact-flutter-3.44/flutter/macos/Runner \
+            ../bridge-artifact-flutter-3.44/flutter/ios/Runner
+
+          cp ./src/bridge_generated.rs ../bridge-artifact-flutter-3.44/src/
+          cp ./src/bridge_generated.io.rs ../bridge-artifact-flutter-3.44/src/
+          cp ./flutter/lib/generated_bridge.dart ../bridge-artifact-flutter-3.44/flutter/lib/
+          cp ./flutter/lib/generated_bridge.freezed.dart ../bridge-artifact-flutter-3.44/flutter/lib/
+          cp ./flutter/macos/Runner/bridge_generated.h ../bridge-artifact-flutter-3.44/flutter/macos/Runner/
+          cp ./flutter/ios/Runner/bridge_generated.h ../bridge-artifact-flutter-3.44/flutter/ios/Runner/
+
+      - name: Upload Flutter 3.44 bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-artifact-flutter-3.44
+          path: bridge-artifact-flutter-3.44/
 
   linux:
     needs: generate_bridge
@@ -783,6 +902,28 @@ jobs:
             Write-Host "Ignore the printer driver error."
           }
 
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build and copy privacy-mode WindowInjection.dll
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow topmostwindow
+          Push-Location topmostwindow
+          git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          msbuild WindowInjection\WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw "WindowInjection msbuild failed with exit code $LASTEXITCODE" }
+          Pop-Location
+
+          $dll = "topmostwindow\WindowInjection\x64\Release\WindowInjection.dll"
+          if (!(Test-Path $dll)) {
+            throw "WindowInjection.dll was not produced at $dll"
+          }
+          Copy-Item $dll "rustdesk\rustdesk\WindowInjection.dll" -Force
+          Get-Item "rustdesk\rustdesk\WindowInjection.dll"
+
       - name: Package Windows portable executable
         shell: powershell
         run: |
@@ -818,9 +959,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item $packerExe "dist\rustdesk-$versionSafe-windows-x86_64.exe" -Force
           Get-ChildItem "dist"
-
-      - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
 
       - name: Build MSI
         shell: powershell
@@ -999,7 +1137,7 @@ jobs:
           if-no-files-found: error
 
   macos_arm64:
-    needs: generate_bridge
+    needs: [generate_bridge, generate_bridge_flutter_3_44]
     if: ${{ inputs.build_macos_arm64 }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["macos-15"]' || '["self-hosted", "macOS", "ARM64"]') }}
 
@@ -1060,7 +1198,7 @@ jobs:
           set -euo pipefail
 
           brew update
-          brew install llvm create-dmg opus yasm pkg-config
+          brew install llvm create-dmg opus yasm pkg-config gnu-sed
 
           if ! command -v nasm &> /dev/null; then
             curl -L -o nasm-2.16.03-macosx.zip \
@@ -1086,13 +1224,27 @@ jobs:
         uses: ./.github/actions/setup-flutter
         with:
           target: macos
-          flutter_version: ${{ env.FLUTTER_VERSION }}
+          flutter_version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
+
+      - name: Disable Swift Package Manager for Flutter 3.44
+        shell: bash
+        run: flutter config --no-enable-swift-package-manager
 
       - name: Restore generated Flutter/Rust bridge
         uses: actions/download-artifact@v4
         with:
-          name: bridge-artifact
+          name: bridge-artifact-flutter-3.44
           path: rustdesk/
+
+      - name: Apply Flutter 3.44 source patches
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GNU_SED_BIN="$(brew --prefix gnu-sed)/libexec/gnubin"
+          export PATH="$GNU_SED_BIN:$PATH"
+          cd rustdesk
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
 
       - name: Setup vcpkg
         uses: ./.github/actions/setup-vcpkg

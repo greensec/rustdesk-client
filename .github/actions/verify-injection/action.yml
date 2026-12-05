@@ -32,11 +32,11 @@ runs:
         grep -R "api.rustdesk.com/version/latest" rustdesk/libs/hbb_common/src/lib.rs || true
 
         if [ -n "$CLIENT_NAME" ]; then
-          grep -R "$CLIENT_NAME" \
+          grep -RF "$CLIENT_NAME" \
             rustdesk/Cargo.toml \
             rustdesk/libs/hbb_common/src/config.rs \
             rustdesk/res/rustdesk.desktop \
-            rustdesk/res/rustdesk-link.desktop || true
+            rustdesk/res/rustdesk-link.desktop
         fi
 
         ls -la rustdesk/res/icon.ico rustdesk/res/icon.png rustdesk/res/logo.svg || true
@@ -47,17 +47,27 @@ runs:
       env:
         CLIENT_NAME: ${{ inputs.client_name }}
       run: |
-        Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "custom-rendezvous-server"
+        function Require-Match($Pattern, $Path, $Label) {
+          if (-not (Select-String -Path $Path -Pattern $Pattern -Quiet -ErrorAction SilentlyContinue)) {
+            throw "Missing required injected pattern: $Label"
+          }
+        }
+
+        Require-Match "custom-rendezvous-server" "rustdesk/libs/hbb_common/src/config.rs" "custom rendezvous server"
+        Require-Match "RENDEZVOUS_SERVERS" "rustdesk/libs/hbb_common/src/config.rs" "rendezvous servers"
+        Require-Match "DEFAULT_SETTINGS" "rustdesk/libs/hbb_common/src/config.rs" "default settings"
         Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "relay-server" -ErrorAction SilentlyContinue
         Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "api-server" -ErrorAction SilentlyContinue
-        Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "RENDEZVOUS_SERVERS"
-        Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "DEFAULT_SETTINGS"
 
         if ("$env:CLIENT_NAME" -ne "") {
-          Select-String `
-            -Path rustdesk/Cargo.toml,rustdesk/libs/hbb_common/src/config.rs,rustdesk/res/rustdesk.desktop,rustdesk/res/rustdesk-link.desktop `
-            -Pattern "$env:CLIENT_NAME" `
-            -ErrorAction SilentlyContinue
+          $clientPattern = [regex]::Escape("$env:CLIENT_NAME")
+          $brandPaths = @(
+            "rustdesk/Cargo.toml",
+            "rustdesk/libs/hbb_common/src/config.rs",
+            "rustdesk/res/rustdesk.desktop",
+            "rustdesk/res/rustdesk-link.desktop"
+          )
+          Require-Match $clientPattern $brandPaths "client name"
         }
 
         Get-Item rustdesk/res/icon.ico,rustdesk/res/icon.png,rustdesk/res/logo.svg -ErrorAction SilentlyContinue

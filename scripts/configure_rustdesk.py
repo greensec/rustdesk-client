@@ -15,6 +15,20 @@ def rust_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+
+
+def dart_string(value: str, quote: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("$", "\\$")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+    if quote == '"':
+        return escaped.replace('"', '\\"')
+    return escaped.replace("'", "\\'")
+
+
 def read_text(path: pathlib.Path) -> str:
     return path.read_text(encoding="utf-8")
 
@@ -404,7 +418,7 @@ def patch_rpm_dependencies(source_dir: pathlib.Path) -> None:
     # Fedora/RHEL spec
     replace_optional(
         fedora_spec,
-        r"(Requires:\s+gtk3 libxcb libXfixes alsa-lib libva pam gstreamer1-plugins-base)(\n)",
+        r"(Requires:\s+gtk3 libxcb libXfixes alsa-lib libva(?: pam)? gstreamer1-plugins-base)(\n)",
         r"\1, glibc >= 2.31, libstdc++ >= 10.2.1\2",
         "fedora rpm runtime dependencies",
     )
@@ -412,7 +426,7 @@ def patch_rpm_dependencies(source_dir: pathlib.Path) -> None:
     # openSUSE spec
     replace_optional(
         suse_spec,
-        r"(Requires:\s+gtk3 libxcb1 libXfixes3 alsa-utils libXtst6 libva2 pam gstreamer-plugins-base gstreamer-plugin-pipewire)(\n)",
+        r"(Requires:\s+gtk3 libxcb1 libXfixes3 alsa-utils libXtst6 libva2(?: pam)? gstreamer-plugins-base gstreamer-plugin-pipewire)(\n)",
         r"\1, glibc >= 2.31, libstdc++6 >= 10.2.1\2",
         "suse rpm runtime dependencies",
     )
@@ -430,7 +444,7 @@ def patch_deb_dependencies(source_dir: pathlib.Path) -> None:
     # (currently glibc 2.31 / GLIBCXX_3.4.28, i.e. Ubuntu 20.04 / Debian 11).
     replace_optional(
         build_py,
-        r"(libpam0g, gstreamer1\.0-pipewire)(%s)",
+        r"(Depends:[^\n]*gstreamer1\.0-pipewire)(%s)",
         r"\1, libc6 (>= 2.31), libstdc++6 (>= 10.2.1)\2",
         "deb runtime dependencies",
     )
@@ -449,7 +463,7 @@ def apply_flutter_titles(source_dir: pathlib.Path, app_name: str, company: str) 
         # Patch getWindowName() to use the branded name for the window title bar
         text = text.replace(
             "  final name = bind.mainGetAppNameSync();",
-            f'  final name = "{app_name}";',
+            f'  final name = "{dart_string(app_name, chr(34))}";',
         )
 
         if text != original:
@@ -476,14 +490,14 @@ def apply_flutter_titles(source_dir: pathlib.Path, app_name: str, company: str) 
             # Patch about dialog title
             text = text.replace(
                 "_Card(title: translate('About RustDesk'), children: [",
-                f"_Card(title: 'About {app_name}', children: [",
+                f"_Card(title: 'About {dart_string(app_name, chr(39))}', children: [",
             )
 
         if company:
             # Patch hardcoded copyright in about dialog
             text, _ = re.subn(
                 r"Purslane( Tech Pte\.)? Ltd\.",
-                company.replace("\\", "\\\\"),
+                lambda _match: dart_string(company, chr(39)),
                 text,
             )
 

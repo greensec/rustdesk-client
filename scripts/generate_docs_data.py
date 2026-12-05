@@ -127,7 +127,7 @@ def generate_release_yml() -> None:
         "tag": tag,
         "title": title,
         "prerelease": prerelease,
-        "assets": {"linux": [], "windows": [], "android": []},
+        "assets": {"linux": [], "windows": [], "macos": [], "android": []},
         "upstream_macos": {
             "x64": {"name": "", "url": ""},
             "arm64": {"name": "", "url": ""},
@@ -156,6 +156,8 @@ def generate_release_yml() -> None:
                 release["assets"]["linux"].append(item)
             elif "windows" in name or name.endswith(".exe") or name.endswith(".msi"):
                 release["assets"]["windows"].append(item)
+            elif "macos" in name or name.endswith((".dmg", ".pkg")):
+                release["assets"]["macos"].append(item)
             elif "android" in name or name.endswith(".apk"):
                 release["assets"]["android"].append(item)
     except subprocess.CalledProcessError as exc:
@@ -199,7 +201,7 @@ def generate_release_yml() -> None:
         f.write(f"title: {yaml_string(release['title'])}\n")
         f.write(f"prerelease: {str(release['prerelease']).lower()}\n")
         f.write("assets:\n")
-        for plat in ("linux", "windows", "android"):
+        for plat in ("linux", "windows", "macos", "android"):
             f.write(f"  {plat}:\n")
             for item in sorted(release["assets"][plat], key=asset_sort_key):
                 f.write(f"    - name: {yaml_string(item['name'])}\n")
@@ -269,7 +271,8 @@ def generate_config_yml() -> None:
         with inc.open("w") as f:
             f.write(svg.strip() + "\n")
     except Exception as exc:
-        print(f"Warning: could not generate QR SVG: {exc}")
+        print(f"Could not generate QR SVG: {exc}")
+        raise
 
 
 def main() -> int:

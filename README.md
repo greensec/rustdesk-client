@@ -4,7 +4,7 @@ Custom RustDesk client builder with self-hosted server defaults and branding inj
 
 ## Overview
 
-This repository automates the build and packaging of a customized [RustDesk](https://github.com/rustdesk/rustdesk) client. It fetches the upstream RustDesk source, injects your self-hosted server configuration and branding, then builds signed packages for Linux, Windows, macOS, and Android via GitHub Actions.
+This repository automates the build and packaging of a customized [RustDesk](https://github.com/rustdesk/rustdesk) client. It fetches the upstream RustDesk source, injects your self-hosted server configuration and branding, then builds packages for Linux, Windows, macOS, and Android via GitHub Actions.
 
 ## What It Does
 
@@ -95,6 +95,19 @@ Set `CLIENT_CONFIG` as a **repository variable** containing a single-line JSON o
 
 For the full list of available settings, see the [RustDesk Advanced Client Settings documentation](https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/).
 
+
+### Update signing configuration
+
+In-app verified updates require one secret and two repository variables:
+
+| Name | Kind | Description |
+|------|------|-------------|
+| `UPDATE_SIGNING_KEY` | secret | Base64-encoded 32-byte ed25519 signing seed used to sign release update metadata |
+| `UPDATE_KEY_ID` | variable | Key identifier embedded in the client and metadata |
+| `UPDATE_PUBKEY` | variable | Base64-encoded ed25519 public key corresponding to `UPDATE_SIGNING_KEY` |
+
+Generate a key pair locally with Python and PyNaCl, store the seed in `UPDATE_SIGNING_KEY`, and store the verify key in `UPDATE_PUBKEY`.
+
 ## Asset Branding
 
 Place image assets in a `branding/` directory at the root of this repository. The build workflow automatically copies them into the RustDesk source tree.
@@ -142,9 +155,9 @@ Only include the files you want to override; missing ones will keep the upstream
 | `use_github_runners` | Use GitHub-hosted runners instead of self-hosted runners | `true` |
 | `build_linux` | Build Linux packages | `true` |
 | `build_windows` | Build Windows packages | `true` |
-| `build_macos_x64` | Build macOS x64 (Intel) package | `true` |
-| `build_macos_arm64` | Build macOS ARM64 (Apple Silicon) package | `true` |
-| `build_android` | Build Android packages | `true` |
+| `build_macos_x64` | Build macOS x64 (Intel) package | `false` |
+| `build_macos_arm64` | Build macOS ARM64 (Apple Silicon) package | `false` |
+| `build_android` | Build Android packages | `false` |
 | `website_url` | Override the website URL for this run | falls back to `vars.WEBSITE_URL` or `https://greensec.de` |
 | `privacy_url` | Override the privacy policy URL for this run | falls back to `vars.PRIVACY_URL` or `https://greensec.de/datenschutz` |
 

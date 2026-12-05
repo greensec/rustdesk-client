@@ -91,6 +91,14 @@ window.RUSTDESK_CONFIG = {
             macOS
           </h3>
           <p class="detected-label" hidden data-i18n="platform.detected">Detected on this device</p>
+          {% assign macos_assets = site.data.release.assets.macos %}
+          {% if macos_assets.size > 0 %}
+          <ul>
+            {% for asset in macos_assets %}
+            <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+            {% endfor %}
+          </ul>
+          {% else %}
           {% assign macos_x64 = site.data.release.upstream_macos.x64 %}
           {% assign macos_arm64 = site.data.release.upstream_macos.arm64 %}
           {% if macos_x64.url != "" or macos_arm64.url != "" %}
@@ -109,6 +117,7 @@ window.RUSTDESK_CONFIG = {
           {% else %}
           <p class="no-build" data-i18n="noBuild.macos">No macOS builds available yet.</p>
           {% endif %}
+          {% endif %}
         </div>
       </div>
 
@@ -119,6 +128,14 @@ window.RUSTDESK_CONFIG = {
           Android
         </h3>
         <p class="detected-label" hidden data-i18n="platform.detected">Detected on this device</p>
+        {% assign android_assets = site.data.release.assets.android %}
+        {% if android_assets.size > 0 %}
+        <ul>
+          {% for asset in android_assets %}
+          <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+          {% endfor %}
+        </ul>
+        {% else %}
         {% assign android_arm64 = site.data.release.upstream_android.arm64 %}
         {% assign android_arm32 = site.data.release.upstream_android.arm32 %}
         {% assign android_x64 = site.data.release.upstream_android.x64 %}
@@ -144,6 +161,7 @@ window.RUSTDESK_CONFIG = {
         </div>
         {% else %}
         <p class="no-build" data-i18n="noBuild.android">No Android builds available yet.</p>
+        {% endif %}
         {% endif %}
       </div>
 

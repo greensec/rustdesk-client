@@ -54,7 +54,9 @@ runs:
         PATCH_FILE="$GITHUB_WORKSPACE/rustdesk/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
         FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
 
-        if [ -f "$PATCH_FILE" ]; then
+        if [ "${{ inputs.flutter_version }}" != "3.24.5" ]; then
+          echo "Flutter dropdown patch is only needed for Flutter 3.24.5; skipping"
+        elif [ -f "$PATCH_FILE" ]; then
           cd "$FLUTTER_ROOT"
 
           if git apply --check "$PATCH_FILE"; then
