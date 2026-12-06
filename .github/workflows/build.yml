@@ -443,6 +443,8 @@ jobs:
           update_repo: ${{ github.repository }}
           update_key_id: ${{ vars.UPDATE_KEY_ID }}
           update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
       - name: Verify injection
@@ -624,6 +626,8 @@ jobs:
           update_repo: ${{ github.repository }}
           update_key_id: ${{ vars.UPDATE_KEY_ID }}
           update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
       - name: Download Linux packages
@@ -700,6 +704,8 @@ jobs:
           update_repo: ${{ github.repository }}
           update_key_id: ${{ vars.UPDATE_KEY_ID }}
           update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
       - name: Download Linux packages

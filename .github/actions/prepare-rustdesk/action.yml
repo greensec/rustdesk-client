@@ -63,6 +63,14 @@ inputs:
     description: Base64-encoded ed25519 public key trusted to sign update metadata
     required: false
     default: ""
+  apt_repo_url:
+    description: Base URL of the apt repository to register in the deb postinst
+    required: false
+    default: ""
+  apt_repo_key:
+    description: ASCII-armored PGP public key of the apt repository signing key
+    required: false
+    default: ""
   target:
     description: Target platform (linux, windows, macos, android)
     required: true
@@ -109,6 +117,8 @@ runs:
         UPDATE_REPO: ${{ inputs.update_repo }}
         UPDATE_KEY_ID: ${{ inputs.update_key_id }}
         UPDATE_PUBKEY: ${{ inputs.update_pubkey }}
+        APT_REPO_URL: ${{ inputs.apt_repo_url }}
+        APT_REPO_KEY: ${{ inputs.apt_repo_key }}
       run: |
         set -euo pipefail
 
@@ -130,6 +140,8 @@ runs:
         [ -n "$UPDATE_REPO" ] && args+=(--update-repo "$UPDATE_REPO")
         [ -n "$UPDATE_KEY_ID" ] && args+=(--update-key-id "$UPDATE_KEY_ID")
         [ -n "$UPDATE_PUBKEY" ] && args+=(--update-pubkey "$UPDATE_PUBKEY")
+        [ -n "$APT_REPO_URL" ] && args+=(--apt-repo-url "$APT_REPO_URL")
+        [ -n "$APT_REPO_KEY" ] && args+=(--apt-repo-key "$APT_REPO_KEY")
 
         python3 scripts/configure_rustdesk.py "${args[@]}"
 

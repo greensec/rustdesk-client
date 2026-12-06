@@ -62,6 +62,86 @@ jobs:
         with:
           source: ./docs
           destination: ./_site
+      - name: Check apt signing configuration
+        id: apt_config
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
+        run: |
+          if [ -n "$APT_SIGNING_KEY" ] && [ -n "$APT_PUBLIC_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::APT_SIGNING_KEY/APT_PUBLIC_KEY not set; apt repository will not be published."
+          fi
+
+      - name: Download latest stable release deb
+        id: download_deb
+        if: steps.apt_config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # releases/latest is always the newest non-prerelease, so the
+          # stateless Pages deployment never loses the repo when a prerelease
+          # or a docs-only push triggers a rebuild.
+          if ! tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" || [ -z "$tag" ]; then
+            echo "::warning::No stable release found; apt repository is skipped."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "building apt repo from release $tag"
+
+          mkdir -p apt-input
+          shopt -s nullglob
+          if ! gh release download "$tag" --repo "$REPO" --pattern '*.deb' --dir apt-input --clobber; then
+            echo "::warning::Release $tag carries no .deb asset; apt repository is skipped."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          debs=(apt-input/*.deb)
+          if [ "${#debs[@]}" -eq 0 ]; then
+            echo "::warning::Release $tag carries no .deb asset; apt repository is skipped."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          for f in "${debs[@]}"; do
+            pkg=$(dpkg-deb -f "$f" Package)
+            ver=$(dpkg-deb -f "$f" Version)
+            arch=$(dpkg-deb -f "$f" Architecture)
+            mv "$f" "apt-input/${pkg}_${ver}_${arch}.deb"
+          done
+          ls -la apt-input/
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build apt repository
+        if: steps.apt_config.outputs.enabled == 'true' && steps.download_deb.outputs.found == 'true'
+        uses: smeinecke/apt-repo-action@v2.3.0
+        with:
+          github_token: ${{ github.token }}
+          repo_supported_arch: amd64
+          repo_supported_version: stable
+          file: apt-input/*.deb
+          file_target_version: stable
+          private_key: ${{ secrets.APT_SIGNING_KEY }}
+          public_key: ${{ vars.APT_PUBLIC_KEY }}
+          key_passphrase: ""
+          output_dir: apt-repo-output
+
+      - name: Copy apt repository into Pages artifact
+        if: steps.apt_config.outputs.enabled == 'true' && steps.download_deb.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+
+          mkdir -p _site/repo
+          cp -a apt-repo-output/repo/dists _site/repo/
+          cp -a apt-repo-output/repo/pool _site/repo/
+          cp apt-repo-output/public.key apt-repo-output/public.gpg _site/
+          find _site/repo -maxdepth 2 | sort
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
 

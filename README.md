@@ -108,6 +108,26 @@ In-app verified updates require one secret and two repository variables:
 
 Generate a key pair locally with Python and PyNaCl, store the seed in `UPDATE_SIGNING_KEY`, and store the verify key in `UPDATE_PUBKEY`.
 
+### APT repository
+
+The Debian/Ubuntu `.deb` automatically registers an APT repository on install,
+so hosts receive future client updates through `apt upgrade`. The repository is
+GPG-signed, rebuilt from the latest stable release on every Pages deployment,
+and served from GitHub Pages at `https://<owner>.github.io/<repo>/repo`.
+
+Required configuration:
+
+| Name | Kind | Description |
+|------|------|-------------|
+| `APT_SIGNING_KEY` | secret | ASCII-armored GPG private key used to sign the repository metadata |
+| `APT_PUBLIC_KEY` | variable | ASCII-armored GPG public key embedded in the deb and published as `public.key` |
+| `APT_REPO_URL` | variable | Optional override for the repository base URL; defaults to the fork's GitHub Pages `repo/` path |
+
+`scripts/gen-signing-key.sh` generates a dedicated keypair, writes it to the
+gitignored `.secret/` directory, exports `public.key`, and uploads both values
+with `gh`. Rotate by deleting `.secret/apt-signing.key` and re-running it -
+clients pick up new keys only with freshly installed debs, so rotate carefully.
+
 ## Asset Branding
 
 Place image assets in a `branding/` directory at the root of this repository. The build workflow automatically copies them into the RustDesk source tree.

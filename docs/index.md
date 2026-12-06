@@ -59,6 +59,9 @@ window.RUSTDESK_CONFIG = {
           <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
           {% endfor %}
         </ul>
+        <div class="note">
+          <span data-i18n="linux.aptNote">The .deb package automatically registers our APT repository, so future updates arrive through <code>apt upgrade</code>.</span>
+        </div>
         {% else %}
         <p class="no-build" data-i18n="noBuild.linux">No Linux builds available yet.</p>
         {% endif %}

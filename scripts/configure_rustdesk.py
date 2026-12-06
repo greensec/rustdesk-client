@@ -432,6 +432,109 @@ def patch_rpm_dependencies(source_dir: pathlib.Path) -> None:
     )
 
 
+APT_REPO_POSTINST_TEMPLATE = """
+# Register the rustdesk-client apt repository so future updates
+# are offered through apt upgrade.
+if [ "$1" = configure ]; then
+    APT_KEYRING=@KEYRING@
+    cat > "$APT_KEYRING" <<'RUSTDESK_CLIENT_APT_KEY'
+@KEY@
+RUSTDESK_CLIENT_APT_KEY
+    chmod 0644 "$APT_KEYRING"
+
+    DISTRO_ID=debian
+    if [ -r /etc/os-release ]; then
+        . /etc/os-release
+        DISTRO_ID="${ID:-debian}"
+    fi
+
+    if [ -f "/etc/apt/sources.list.d/${DISTRO_ID}.sources" ]; then
+        rm -f /etc/apt/sources.list.d/rustdesk-client.list
+        cat > /etc/apt/sources.list.d/rustdesk-client.sources <<EOF
+Types: deb
+URIs: @URL@
+Suites: stable
+Components: main
+Signed-By: $APT_KEYRING
+Architectures: amd64
+EOF
+    else
+        rm -f /etc/apt/sources.list.d/rustdesk-client.sources
+        echo "deb [signed-by=$APT_KEYRING arch=amd64] @URL@ stable main" \\
+            > /etc/apt/sources.list.d/rustdesk-client.list
+    fi
+fi
+"""
+
+APT_REPO_KEYRING_PATH = "/usr/share/keyrings/rustdesk-client-archive-keyring.asc"
+
+
+def patch_deb_postinst_apt_repo(
+    source_dir: pathlib.Path, repo_url: str, repo_key: str
+) -> None:
+    """Register the apt repository in the deb maintainer scripts.
+
+    Appends a repository-setup block to upstream's res/DEBIAN/postinst and a
+    cleanup block to postrm. The armored public key is embedded directly so
+    the keyring is installed even on offline hosts. Nothing is patched when
+    no repo url/key is configured, keeping forks without an apt repo unaffected.
+    """
+    if not repo_url or not repo_key:
+        print("No apt repo url/key provided; apt repository injection skipped")
+        return
+
+    if not repo_url.startswith("https://"):
+        raise ValueError(f"--apt-repo-url must be an https URL, got: {repo_url}")
+    key_body = repo_key.strip()
+    if not key_body.startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----"):
+        raise ValueError("--apt-repo-key must be an ASCII-armored PGP public key")
+    if not key_body.endswith("-----END PGP PUBLIC KEY BLOCK-----"):
+        raise ValueError("--apt-repo-key looks truncated or malformed")
+
+    debian_dir = source_dir / "res" / "DEBIAN"
+    postinst = debian_dir / "postinst"
+    if not postinst.exists():
+        print(f"Skipped apt repo injection; file not found: {postinst}")
+        return
+
+    block = APT_REPO_POSTINST_TEMPLATE.replace("@KEYRING@", APT_REPO_KEYRING_PATH)
+    block = block.replace("@URL@", repo_url.rstrip("/"))
+    block = block.replace("@KEY@", key_body)
+
+    text = read_text(postinst)
+    if "RUSTDESK_CLIENT_APT_KEY" in text:
+        print("apt repo injection already present in postinst")
+    else:
+        if not text.endswith("\n"):
+            text += "\n"
+        write_text(postinst, text + block)
+        print("Updated deb postinst with apt repository setup")
+
+    postrm = debian_dir / "postrm"
+    if postrm.exists():
+        text = read_text(postrm)
+        if "rustdesk-client-archive-keyring" not in text:
+            cleanup = (
+                "\nif [ \"$1\" = purge ]; then\n"
+                "    rm -f /etc/apt/sources.list.d/rustdesk-client.list \\\n"
+                "        /etc/apt/sources.list.d/rustdesk-client.sources \\\n"
+                f"        {APT_REPO_KEYRING_PATH}\n"
+                "fi\n"
+            )
+            stripped = text.rstrip()
+            if stripped.endswith("exit 0"):
+                # upstream postrm ends with `exit 0`; appended code after it
+                # would never run, so insert the cleanup before it instead
+                head, sep, tail = stripped.rpartition("exit 0")
+                text = head + cleanup + "\n" + sep + tail + "\n"
+            else:
+                if not text.endswith("\n"):
+                    text += "\n"
+                text += cleanup
+            write_text(postrm, text)
+            print("Updated deb postrm with apt repository cleanup")
+
+
 def patch_deb_dependencies(source_dir: pathlib.Path) -> None:
     build_py = source_dir / "build.py"
     if not build_py.exists():
@@ -771,6 +874,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--update-repo", default="")
     parser.add_argument("--update-key-id", default="")
     parser.add_argument("--update-pubkey", default="")
+    parser.add_argument("--apt-repo-url", default="")
+    parser.add_argument("--apt-repo-key", default="")
 
     return parser.parse_args()
 
@@ -830,6 +935,12 @@ def main() -> int:
         patch_rpm_dependencies(source_dir=source_dir)
 
         apply_flutter_titles(source_dir=source_dir, app_name=app_name, company=company)
+
+        patch_deb_postinst_apt_repo(
+            source_dir=source_dir,
+            repo_url=args.apt_repo_url.strip(),
+            repo_key=args.apt_repo_key.strip(),
+        )
 
         apply_update_config(
             source_dir=source_dir,
