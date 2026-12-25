@@ -326,7 +326,8 @@ jobs:
           while IFS= read -r filename; do
             path="${filename#Filename: }"
             path="${path#./}"
-            test -f "_site/$path"
+            # Filename is relative to the repository root at _site/repo.
+            test -f "_site/repo/$path"
           done < <(grep '^Filename: ' "$packages_file")
 
           if find _site/repo -type f \( \
@@ -341,11 +342,12 @@ jobs:
             exit 1
           fi
 
-          python3 -m http.server 8765 --bind 127.0.0.1 --directory _site &
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+          python3 -m http.server "$port" --bind 127.0.0.1 --directory _site &
           server_pid=$!
           trap 'kill $server_pid 2>/dev/null || true' EXIT
           for _ in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8765/repo/dists/stable/InRelease >/dev/null && break
+            curl -fsS "http://127.0.0.1:$port/repo/dists/stable/InRelease" >/dev/null && break
             sleep 1
           done
 
@@ -353,8 +355,8 @@ jobs:
           mkdir -p "$apt_root/lists/partial" "$apt_root/cache/archives/partial" "$apt_root/etc"
           cp _site/public.gpg "$apt_root/rustdesk-client.gpg"
           source_file="$apt_root/etc/rustdesk-client.list"
-          printf 'deb [signed-by=%s arch=amd64] http://127.0.0.1:8765/repo stable main\n' \
-            "$apt_root/rustdesk-client.gpg" > "$source_file"
+          printf 'deb [signed-by=%s arch=amd64] http://127.0.0.1:%s/repo stable main\n' \
+            "$apt_root/rustdesk-client.gpg" "$port" > "$source_file"
 
           apt-get update \
             -o Dir::State::Lists="$apt_root/lists" \
@@ -363,8 +365,10 @@ jobs:
             -o Dir::Etc::sourceparts="-" \
             -o APT::Get::ListCleanup="0" \
             -o APT::Sandbox::User="root"
-          apt-cache policy rustdesk \
-            -o Dir::State::Lists="$apt_root/lists" | grep -Eq 'Candidate: [0-9]'
+          LC_ALL=C apt-cache policy rustdesk \
+            -o Dir::State::Lists="$apt_root/lists" \
+            -o Dir::Etc::sourcelist="$source_file" \
+            -o Dir::Etc::sourceparts="-" | grep -Eq 'Candidate: [0-9]'
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
