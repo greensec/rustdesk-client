@@ -17,7 +17,7 @@ runs:
       shell: bash
       env:
         VCPKG_COMMIT_ID: ${{ inputs.vcpkg_commit_id }}
-      run: |
+      run: | # zizmor: ignore[github-env] writes only static workspace paths
         set -euo pipefail
 
         VCPKG_REF="$VCPKG_COMMIT_ID"
@@ -53,7 +53,7 @@ runs:
       shell: powershell
       env:
         VCPKG_COMMIT_ID: ${{ inputs.vcpkg_commit_id }}
-      run: |
+      run: | # zizmor: ignore[github-env] writes only static workspace paths
         $vcpkgRef = $env:VCPKG_COMMIT_ID
         $manifest = "$env:GITHUB_WORKSPACE\rustdesk\vcpkg.json"
         if (Test-Path $manifest) {

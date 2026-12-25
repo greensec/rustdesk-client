@@ -17,7 +17,7 @@ runs:
   steps:
     - name: Ensure rustup is installed
       shell: bash
-      run: |
+      run: | # zizmor: ignore[github-env] writes a static cargo path
         set -euo pipefail
 
         if ! command -v rustup >/dev/null 2>&1; then
@@ -31,10 +31,11 @@ runs:
       shell: bash
       env:
         RUST_VERSION: ${{ inputs.rust_version }}
+        TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
 
-        if [ "${{ inputs.target }}" = "windows" ]; then
+        if [ "$TARGET" = "windows" ]; then
           rustup toolchain install "${RUST_VERSION}-x86_64-pc-windows-msvc" --profile minimal --component rustfmt
           rustup default "${RUST_VERSION}-x86_64-pc-windows-msvc"
         else

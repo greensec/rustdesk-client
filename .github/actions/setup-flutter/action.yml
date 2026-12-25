@@ -12,12 +12,29 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Setup Flutter
-      uses: subosito/flutter-action@v2
+    - name: Restore Flutter SDK cache
+      id: flutter_sdk_cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        channel: stable
-        flutter-version: ${{ inputs.flutter_version }}
-        cache: true
+        path: ${{ github.workspace }}/flutter-sdk
+        key: flutter-sdk-${{ runner.os }}-${{ inputs.flutter_version }}
+
+    - name: Install Flutter SDK
+      if: steps.flutter_sdk_cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FLUTTER_VERSION_VALUE: ${{ inputs.flutter_version }}
+      run: |
+        set -euo pipefail
+        rm -rf "$GITHUB_WORKSPACE/flutter-sdk"
+        git clone --depth 1 --branch "$FLUTTER_VERSION_VALUE" \
+          https://github.com/flutter/flutter.git "$GITHUB_WORKSPACE/flutter-sdk"
+
+    - name: Add Flutter SDK to PATH
+      shell: bash
+      run: | # zizmor: ignore[github-env] writes a static workspace path
+        set -euo pipefail
+        echo "$GITHUB_WORKSPACE/flutter-sdk/bin" >> "$GITHUB_PATH"
 
     - name: Disable Flutter analytics
       shell: bash
@@ -30,17 +47,19 @@ runs:
 
     - name: Precache Flutter artifacts
       shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
 
         flutter --version
         dart --version
 
-        if [ "${{ inputs.target }}" = "windows" ]; then
+        if [ "$TARGET" = "windows" ]; then
           flutter precache --windows
-        elif [ "${{ inputs.target }}" = "macos" ]; then
+        elif [ "$TARGET" = "macos" ]; then
           flutter precache --macos
-        elif [ "${{ inputs.target }}" = "android" ]; then
+        elif [ "$TARGET" = "android" ]; then
           flutter precache --android
         else
           flutter precache --linux
@@ -48,13 +67,15 @@ runs:
 
     - name: Patch Flutter
       shell: bash
+      env:
+        FLUTTER_VERSION_VALUE: ${{ inputs.flutter_version }}
       run: |
         set -euo pipefail
 
         PATCH_FILE="$GITHUB_WORKSPACE/rustdesk/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
         FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
 
-        if [ "${{ inputs.flutter_version }}" != "3.24.5" ]; then
+        if [ "$FLUTTER_VERSION_VALUE" != "3.24.5" ]; then
           echo "Flutter dropdown patch is only needed for Flutter 3.24.5; skipping"
         elif [ -f "$PATCH_FILE" ]; then
           cd "$FLUTTER_ROOT"

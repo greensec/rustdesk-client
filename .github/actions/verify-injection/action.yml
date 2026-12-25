@@ -21,25 +21,70 @@ runs:
       run: |
         set -euo pipefail
 
-        grep -R "custom-rendezvous-server" rustdesk/libs/hbb_common/src/config.rs
-        grep -R "relay-server" rustdesk/libs/hbb_common/src/config.rs || true
-        grep -R "api-server" rustdesk/libs/hbb_common/src/config.rs || true
-        grep -R "RENDEZVOUS_SERVERS" rustdesk/libs/hbb_common/src/config.rs
-        grep -R "DEFAULT_SETTINGS" rustdesk/libs/hbb_common/src/config.rs
-
-        grep -R "api.github.com/repos" rustdesk/libs/hbb_common/src/lib.rs || true
-        grep -R "html_url" rustdesk/libs/hbb_common/src/lib.rs || true
-        grep -R "api.rustdesk.com/version/latest" rustdesk/libs/hbb_common/src/lib.rs || true
+        config_file=rustdesk/libs/hbb_common/src/config.rs
+        grep -q '"custom-rendezvous-server"' "$config_file"
+        grep -q '"key"' "$config_file"
+        grep -q 'pub const RENDEZVOUS_SERVERS' "$config_file"
+        grep -q 'DEFAULT_SETTINGS' "$config_file"
 
         if [ -n "$CLIENT_NAME" ]; then
-          grep -RF "$CLIENT_NAME" \
-            rustdesk/Cargo.toml \
-            rustdesk/libs/hbb_common/src/config.rs \
-            rustdesk/res/rustdesk.desktop \
-            rustdesk/res/rustdesk-link.desktop
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          name = os.environ["CLIENT_NAME"]
+          root = pathlib.Path("rustdesk")
+          failures = []
+
+          def rust_string(value):
+              return value.replace("\\", "\\\\").replace('"', '\\"')
+
+          def dart_string(value, quote):
+              escaped = (
+                  value.replace("\\", "\\\\")
+                  .replace("$", "\\$")
+                  .replace("\r", "\\r")
+                  .replace("\n", "\\n")
+              )
+              return escaped.replace(quote, "\\" + quote)
+
+          cargo = root / "Cargo.toml"
+          cargo_lines = cargo.read_text(encoding="utf-8").splitlines()
+          expected_product = f'ProductName = "{rust_string(name)}"'
+          if expected_product not in cargo_lines:
+              failures.append("Cargo.toml ProductName")
+
+          expected_desktop = f"Name={name}"
+          desktop_counts = {
+              root / "res/rustdesk.desktop": 2,
+              root / "res/rustdesk-link.desktop": 1,
+          }
+          for path, expected_count in desktop_counts.items():
+              lines = path.read_text(encoding="utf-8").splitlines()
+              if lines.count(expected_desktop) != expected_count:
+                  failures.append(f"{path} Name entries")
+
+          common = root / "flutter/lib/common.dart"
+          expected_window = f'  final name = "{dart_string(name, chr(34))}";'
+          if expected_window not in common.read_text(encoding="utf-8").splitlines():
+              failures.append("Flutter window title")
+
+          settings = root / "flutter/lib/desktop/pages/desktop_setting_page.dart"
+          expected_about = f"_Card(title: 'About {dart_string(name, chr(39))}', children: ["
+          if expected_about not in settings.read_text(encoding="utf-8"):
+              failures.append("Flutter About title")
+
+          if failures:
+              print("Missing injected branding: " + ", ".join(failures), file=sys.stderr)
+              raise SystemExit(1)
+          PY
         fi
 
-        ls -la rustdesk/res/icon.ico rustdesk/res/icon.png rustdesk/res/logo.svg || true
+        test -f rustdesk/res/icon.ico
+        test -f rustdesk/res/icon.png
+        test -f rustdesk/res/logo.svg
 
     - name: Verify injection on Windows
       if: inputs.target == 'windows'
@@ -47,27 +92,33 @@ runs:
       env:
         CLIENT_NAME: ${{ inputs.client_name }}
       run: |
+        $ErrorActionPreference = "Stop"
+
         function Require-Match($Pattern, $Path, $Label) {
           if (-not (Select-String -Path $Path -Pattern $Pattern -Quiet -ErrorAction SilentlyContinue)) {
             throw "Missing required injected pattern: $Label"
           }
         }
 
-        Require-Match "custom-rendezvous-server" "rustdesk/libs/hbb_common/src/config.rs" "custom rendezvous server"
-        Require-Match "RENDEZVOUS_SERVERS" "rustdesk/libs/hbb_common/src/config.rs" "rendezvous servers"
-        Require-Match "DEFAULT_SETTINGS" "rustdesk/libs/hbb_common/src/config.rs" "default settings"
-        Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "relay-server" -ErrorAction SilentlyContinue
-        Select-String -Path rustdesk/libs/hbb_common/src/config.rs -Pattern "api-server" -ErrorAction SilentlyContinue
+        $configFile = "rustdesk/libs/hbb_common/src/config.rs"
+        Require-Match '"custom-rendezvous-server"' $configFile "custom rendezvous server"
+        Require-Match '"key"' $configFile "server key"
+        Require-Match "pub const RENDEZVOUS_SERVERS" $configFile "rendezvous servers"
+        Require-Match "DEFAULT_SETTINGS" $configFile "default settings"
 
         if ("$env:CLIENT_NAME" -ne "") {
-          $clientPattern = [regex]::Escape("$env:CLIENT_NAME")
-          $brandPaths = @(
-            "rustdesk/Cargo.toml",
-            "rustdesk/libs/hbb_common/src/config.rs",
-            "rustdesk/res/rustdesk.desktop",
-            "rustdesk/res/rustdesk-link.desktop"
-          )
-          Require-Match $clientPattern $brandPaths "client name"
+          $name = $env:CLIENT_NAME
+          $rustName = $name.Replace("\\", "\\\\").Replace('"', '\"')
+          $dartDoubleName = $name.Replace("\\", "\\\\").Replace('$', '\$').Replace('"', '\"')
+          $dartSingleName = $name.Replace("\\", "\\\\").Replace('$', '\$').Replace("'", "\'")
+
+          Require-Match ('(?m)^ProductName\s*=\s*"' + [regex]::Escape($rustName) + '"$') "rustdesk/Cargo.toml" "Cargo ProductName"
+          $mainDesktopMatches = @(Select-String -Path "rustdesk/res/rustdesk.desktop" -Pattern ('^Name=' + [regex]::Escape($name) + '$')).Count
+          if ($mainDesktopMatches -ne 2) { throw "Expected two branded Name entries in rustdesk.desktop, found $mainDesktopMatches" }
+          $linkDesktopMatches = @(Select-String -Path "rustdesk/res/rustdesk-link.desktop" -Pattern ('^Name=' + [regex]::Escape($name) + '$')).Count
+          if ($linkDesktopMatches -ne 1) { throw "Expected one branded Name entry in rustdesk-link.desktop, found $linkDesktopMatches" }
+          Require-Match ('^  final name = "' + [regex]::Escape($dartDoubleName) + '";$') "rustdesk/flutter/lib/common.dart" "Flutter window title"
+          Require-Match ([regex]::Escape("_Card(title: 'About $dartSingleName', children: [")) "rustdesk/flutter/lib/desktop/pages/desktop_setting_page.dart" "Flutter About title"
         }
 
-        Get-Item rustdesk/res/icon.ico,rustdesk/res/icon.png,rustdesk/res/logo.svg -ErrorAction SilentlyContinue
+        Get-Item rustdesk/res/icon.ico,rustdesk/res/icon.png,rustdesk/res/logo.svg | Out-Null
