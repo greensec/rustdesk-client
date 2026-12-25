@@ -220,6 +220,7 @@ jobs:
         shell: bash
         env:
           APT_REPO_URL: ${{ vars.APT_REPO_URL }}
+          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
           PAGES_URL: ${{ vars.PAGES_URL }}
           PAGES_BASEURL: ${{ vars.PAGES_BASEURL }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -232,6 +233,20 @@ jobs:
           from urllib.parse import urlsplit
 
           url = os.environ.get("APT_REPO_URL", "").strip()
+          if not os.environ.get("APT_PUBLIC_KEY", "").strip():
+              # Without the public key the deb cannot embed a keyring, so apt
+              # injection must stay disabled end to end. An explicit
+              # APT_REPO_URL without the key is a misconfiguration though;
+              # say so instead of silently dropping it.
+              if url:
+                  raise SystemExit(
+                      "APT_REPO_URL is set but APT_PUBLIC_KEY is missing; "
+                      "configure both or neither"
+                  )
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write("apt_repo_url=\n")
+              print("APT keys not configured; apt repository injection disabled")
+              raise SystemExit(0)
           if not url:
               # Keep the deb postinst repo in lockstep with the Pages site:
               # APT_REPO_URL wins, then the PAGES_URL site URL, then the

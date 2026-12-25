@@ -135,7 +135,12 @@ so hosts receive future client updates through `apt upgrade`. The repository is
 GPG-signed, rebuilt from the latest stable release on every Pages deployment,
 and served from GitHub Pages at `https://<owner>.github.io/<repo>/repo`.
 
-Required configuration:
+The feature is optional: when the keys below are not configured, the build
+leaves the deb untouched and the Pages deploy skips the repository entirely.
+Setting `APT_REPO_URL` without `APT_PUBLIC_KEY` is a misconfiguration and
+fails the build on purpose.
+
+Configuration:
 
 | Name | Kind | Description |
 |------|------|-------------|

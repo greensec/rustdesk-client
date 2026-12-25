@@ -527,6 +527,92 @@ class TestPreflight(unittest.TestCase):
         self.assertIn(f"resolved_ref={self.SHA}", self.out_file.read_text())
 
 
+class TestAptRepoResolution(unittest.TestCase):
+    """Exercises the "Resolve APT repository URL" python heredoc from preflight.
+
+    The key gate keeps forks without APT keys from failing validation: no
+    APT_PUBLIC_KEY means an empty apt_repo_url output, unless the user
+    explicitly asked for a repo URL (a misconfiguration worth failing on).
+    """
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="apt-resolve-"))
+        self.out_file = self.tmp / "ghout"
+        run_block = extract_run(BUILD_YML, "preflight", "Resolve APT repository URL")
+        self.script = extract_python_heredoc(run_block)
+
+    def env(self, **values) -> dict:
+        env = os.environ.copy()
+        env.update(
+            {
+                "GITHUB_OUTPUT": str(self.out_file),
+                "APT_REPO_URL": "",
+                "APT_PUBLIC_KEY": "",
+                "PAGES_URL": "",
+                "PAGES_BASEURL": "",
+                "REPO_OWNER": "greensec",
+                "REPO_NAME": "rustdesk-client",
+            }
+        )
+        env.update(values)
+        return env
+
+    def run_step(self, env: dict) -> subprocess.CompletedProcess:
+        self.out_file.unlink(missing_ok=True)
+        return subprocess.run(
+            ["python3", "-c", self.script], env=env, capture_output=True, text=True, check=False
+        )
+
+    def output_url(self) -> str:
+        for line in self.out_file.read_text().splitlines():
+            if line.startswith("apt_repo_url="):
+                return line.split("=", 1)[1]
+        raise AssertionError("no apt_repo_url output written")
+
+    def test_key_and_explicit_url_wins(self):
+        proc = self.run_step(
+            self.env(APT_PUBLIC_KEY="key", APT_REPO_URL="https://apt.example.com/repo")
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.output_url(), "https://apt.example.com/repo")
+
+    def test_key_and_pages_url_appends_repo(self):
+        proc = self.run_step(self.env(APT_PUBLIC_KEY="key", PAGES_URL="https://dl.example.com/clients"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.output_url(), "https://dl.example.com/clients/repo")
+
+    def test_key_only_default_project_site(self):
+        proc = self.run_step(self.env(APT_PUBLIC_KEY="key"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.output_url(), "https://greensec.github.io/rustdesk-client/repo")
+
+    def test_key_only_owner_site_skips_repo_name(self):
+        proc = self.run_step(self.env(APT_PUBLIC_KEY="key", REPO_NAME="greensec.github.io"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.output_url(), "https://greensec.github.io/repo")
+
+    def test_no_key_outputs_empty_url(self):
+        proc = self.run_step(self.env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.output_url(), "")
+        self.assertIn("injection disabled", proc.stdout)
+
+    def test_no_key_with_explicit_url_fails(self):
+        proc = self.run_step(self.env(APT_REPO_URL="https://apt.example.com/repo"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("configure both or neither", proc.stderr)
+
+    def test_http_url_rejected(self):
+        proc = self.run_step(self.env(APT_PUBLIC_KEY="key", APT_REPO_URL="http://apt.example.com/repo"))
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_url_with_credentials_rejected(self):
+        proc = self.run_step(
+            self.env(APT_PUBLIC_KEY="key", APT_REPO_URL="https://user@apt.example.com/repo")
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
+
 class TestAptDebVerification(unittest.TestCase):
     """Runs the real "Select latest stable release deb" step from pages.yml
     against a generated DEB and throwaway GPG keys."""
