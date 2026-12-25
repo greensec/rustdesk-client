@@ -297,6 +297,9 @@ jobs:
         run: |
           set -euo pipefail
 
+          # jekyll-build-pages runs in a root container; take ownership so the
+          # runner user can add the repo tree before upload.
+          sudo chown -R "$(id -u):$(id -g)" _site
           test -d apt-repo-output/repo/dists
           test -d apt-repo-output/repo/pool
           mkdir -p _site/repo
