@@ -26,8 +26,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -36,12 +34,36 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check apt signing configuration
+        id: apt_config
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APT_SIGNING_KEY" ] || [ -n "$APT_PUBLIC_KEY" ]; then
+            if [ -z "$APT_SIGNING_KEY" ] || [ -z "$APT_PUBLIC_KEY" ]; then
+              echo "APT_SIGNING_KEY and APT_PUBLIC_KEY must be configured together" >&2
+              exit 1
+            fi
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::APT signing is not configured; apt repository will not be published."
+          fi
+
       - name: Refresh docs data
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag || (github.event_name == 'release' && github.event.release.tag_name || '') }}
           RELEASE_TITLE: ${{ inputs.release_title || (github.event_name == 'release' && github.event.release.name || '') }}
@@ -52,106 +74,299 @@ jobs:
           RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
           CLIENT_NAME: ${{ vars.CLIENT_NAME }}
           IMPRINT_URL: ${{ vars.IMPRINT_URL }}
+          APT_REPO_ENABLED: ${{ steps.apt_config.outputs.enabled }}
         run: |
+          set -euo pipefail
           python3 -m pip install "qrcode==8.2"
           python3 scripts/generate_docs_data.py
-      - name: Check apt signing configuration
-        id: apt_config
-        env:
-          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
-        run: |
-          if [ -n "$APT_SIGNING_KEY" ] && [ -n "$APT_PUBLIC_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::APT_SIGNING_KEY/APT_PUBLIC_KEY not set; apt repository will not be published."
-          fi
 
-      - name: Download latest stable release deb
+      - name: Select latest stable release deb
         id: download_deb
         if: steps.apt_config.outputs.enabled == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          APT_PUBLIC_KEY: ${{ vars.APT_PUBLIC_KEY }}
         run: |
           set -euo pipefail
 
-          # releases/latest is always the newest non-prerelease, so the
-          # stateless Pages deployment never loses the repo when a prerelease
-          # or a docs-only push triggers a rebuild.
-          if ! tag="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" || [ -z "$tag" ]; then
-            echo "::warning::No stable release found; apt repository is skipped."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "building apt repo from release $tag"
+          gh api --paginate --slurp "repos/$REPO/releases?per_page=100" > releases.json
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
 
+          pages = json.loads(pathlib.Path("releases.json").read_text())
+          releases = [release for page in pages for release in page]
+          selected = None
+          for release in releases:
+              if release.get("draft") or release.get("prerelease"):
+                  continue
+              assets = [
+                  asset for asset in release.get("assets", [])
+                  if asset.get("name", "").endswith("-linux-x86_64.deb")
+              ]
+              if len(assets) == 1:
+                  selected = (release, assets[0])
+                  break
+
+          if selected is None:
+              print("No published stable release carries one linux amd64 DEB", file=sys.stderr)
+              raise SystemExit(1)
+
+          release, asset = selected
+          tag = release["tag_name"]
+          name = asset["name"]
+          digest = asset.get("digest") or ""
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+              print(f"Unsafe release tag selected: {tag!r}", file=sys.stderr)
+              raise SystemExit(1)
+          if not re.fullmatch(r"[A-Za-z0-9._+:-]+", name):
+              print(f"Unsafe release asset name selected: {name!r}", file=sys.stderr)
+              raise SystemExit(1)
+          if digest and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              print(f"Unsupported release asset digest: {digest!r}", file=sys.stderr)
+              raise SystemExit(1)
+
+          with open("selection.env", "w", encoding="utf-8") as output:
+              output.write(f"tag={tag}\n")
+              output.write(f"asset={name}\n")
+              output.write(f"digest={digest}\n")
+          print(f"Selected {name} from stable release {tag}")
+          PY
+
+          set -a
+          . ./selection.env
+          set +a
           mkdir -p apt-input
-          shopt -s nullglob
-          if ! gh release download "$tag" --repo "$REPO" --pattern '*.deb' --dir apt-input --clobber; then
-            echo "::warning::Release $tag carries no .deb asset; apt repository is skipped."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          debs=(apt-input/*.deb)
-          if [ "${#debs[@]}" -eq 0 ]; then
-            echo "::warning::Release $tag carries no .deb asset; apt repository is skipped."
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          gh release download "$tag" \
+            --repo "$REPO" \
+            --pattern "$asset" \
+            --dir apt-input \
+            --clobber
+
+          deb_file="apt-input/$asset"
+          test -f "$deb_file"
+          if [ -n "$digest" ]; then
+            expected="${digest#sha256:}  $deb_file"
+            printf '%s\n' "$expected" | sha256sum -c -
           fi
 
-          for f in "${debs[@]}"; do
-            pkg=$(dpkg-deb -f "$f" Package)
-            ver=$(dpkg-deb -f "$f" Version)
-            arch=$(dpkg-deb -f "$f" Architecture)
-            mv "$f" "apt-input/${pkg}_${ver}_${arch}.deb"
+          package="$(dpkg-deb -f "$deb_file" Package)"
+          version="$(dpkg-deb -f "$deb_file" Version)"
+          arch="$(dpkg-deb -f "$deb_file" Architecture)"
+          [ "$package" = "rustdesk" ]
+          [ "$arch" = "amd64" ]
+          [ -n "$version" ]
+
+          work_dir="$(mktemp -d)"
+          dpkg-deb -e "$deb_file" "$work_dir/DEBIAN"
+          for script in "$work_dir/DEBIAN"/*; do
+            [ -f "$script" ] || continue
+            case "$(basename "$script")" in
+              postinst|postrm|preinst|prerm)
+                bash -n "$script"
+                ;;
+            esac
           done
+
+          awk '
+            /<<'"'"'RUSTDESK_CLIENT_APT_KEY'"'"'/ { capture=1; next }
+            /^RUSTDESK_CLIENT_APT_KEY$/ { capture=0 }
+            capture { print }
+          ' "$work_dir/DEBIAN/postinst" > "$work_dir/embedded.asc"
+          test -s "$work_dir/embedded.asc"
+          printf '%s\n' "$APT_PUBLIC_KEY" > "$work_dir/supplied.asc"
+
+          export GNUPGHOME="$work_dir/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          embedded_fpr="$(gpg --batch --with-colons --show-keys "$work_dir/embedded.asc" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          supplied_fpr="$(gpg --batch --with-colons --show-keys "$work_dir/supplied.asc" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [ -z "$embedded_fpr" ] || [ -z "$supplied_fpr" ] || [ "$embedded_fpr" != "$supplied_fpr" ]; then
+            echo "APT_PUBLIC_KEY does not match the key embedded in the selected DEB" >&2
+            exit 1
+          fi
+
+          normalized="apt-input/${package}_${version}_${arch}.deb"
+          if [ "$deb_file" != "$normalized" ]; then
+            test ! -e "$normalized"
+            mv "$deb_file" "$normalized"
+          fi
+          test "$(find apt-input -maxdepth 1 -type f -name '*.deb' | wc -l)" -eq 1
           ls -la apt-input/
-          echo "found=true" >> "$GITHUB_OUTPUT"
 
       - name: Build apt repository
-        if: steps.apt_config.outputs.enabled == 'true' && steps.download_deb.outputs.found == 'true'
-        uses: smeinecke/apt-repo-action@v2.3.0
+        if: steps.apt_config.outputs.enabled == 'true'
+        uses: smeinecke/apt-repo-action@89e0cda55fc16a3893dcf9b82509b43f504a55ac # v2.3.1
         with:
-          github_token: ${{ github.token }}
           repo_supported_arch: amd64
           repo_supported_version: stable
           file: apt-input/*.deb
           file_target_version: stable
           private_key: ${{ secrets.APT_SIGNING_KEY }}
           public_key: ${{ vars.APT_PUBLIC_KEY }}
-          key_passphrase: ""
           output_dir: apt-repo-output
 
-      - name: Copy apt repository into Pages artifact
-        if: steps.apt_config.outputs.enabled == 'true' && steps.download_deb.outputs.found == 'true'
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Configure site URL
+        env:
+          PAGES_URL: ${{ vars.PAGES_URL }}
+          PAGES_BASEURL: ${{ vars.PAGES_BASEURL }}
+          ACTION_BASE_URL: ${{ steps.pages.outputs.base_url }}
+          ACTION_BASE_PATH: ${{ steps.pages.outputs.base_path }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          from urllib.parse import urlsplit
 
-          mkdir -p docs/repo
-          cp -a apt-repo-output/repo/dists docs/repo/
-          cp -a apt-repo-output/repo/pool docs/repo/
-          cp apt-repo-output/public.key apt-repo-output/public.gpg docs/
-          find docs/repo -maxdepth 2 | sort
+          raw_url = os.environ.get("PAGES_URL") or os.environ["ACTION_BASE_URL"]
+          parsed = urlsplit(raw_url)
+          if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+              raise SystemExit(f"Invalid Pages URL: {raw_url!r}")
+          if parsed.query or parsed.fragment:
+              raise SystemExit(f"Pages URL must not contain query or fragment: {raw_url!r}")
+          origin = f"{parsed.scheme}://{parsed.netloc}"
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+          override = os.environ.get("PAGES_BASEURL")
+          if override is not None and override != "":
+              if override == "/":
+                  base_path = ""
+              else:
+                  base_path = override.rstrip("/")
+          elif os.environ.get("PAGES_URL"):
+              base_path = parsed.path.rstrip("/")
+          else:
+              base_path = os.environ.get("ACTION_BASE_PATH", "")
+          if base_path and (
+              not base_path.startswith("/")
+              or not re.fullmatch(r"/[A-Za-z0-9._~/-]+", base_path)
+              or ".." in base_path.split("/")
+          ):
+              raise SystemExit(f"Invalid Pages base path: {base_path!r}")
+
+          config = pathlib.Path("docs/_config.yml")
+          lines = config.read_text(encoding="utf-8").splitlines()
+          rendered = {
+              "baseurl": json.dumps(base_path),
+              "url": json.dumps(origin),
+          }
+          seen = set()
+          output = []
+          for line in lines:
+              matched = False
+              for key, value in rendered.items():
+                  if re.match(rf"^{key}\s*:", line):
+                      output.append(f"{key}: {value}")
+                      seen.add(key)
+                      matched = True
+                      break
+              if not matched:
+                  output.append(line)
+          for key, value in rendered.items():
+              if key not in seen:
+                  output.append(f"{key}: {value}")
+          config.write_text("\n".join(output) + "\n", encoding="utf-8")
+          PY
+
       - name: Build with Jekyll
-        uses: actions/jekyll-build-pages@v1
+        uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697 # v1.0.13
         with:
           source: ./docs
           destination: ./_site
+
+      - name: Copy apt repository into Pages artifact
+        if: steps.apt_config.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          test -d apt-repo-output/repo/dists
+          test -d apt-repo-output/repo/pool
+          mkdir -p _site/repo
+          cp -a apt-repo-output/repo/dists _site/repo/
+          cp -a apt-repo-output/repo/pool _site/repo/
+          cp apt-repo-output/public.key apt-repo-output/public.gpg _site/
+          find _site/repo -maxdepth 3 -type f | sort
+
+      - name: Verify apt repository in Pages artifact
+        if: steps.apt_config.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+
+          test -f _site/public.key
+          test -f _site/public.gpg
+          test -f _site/repo/dists/stable/Release
+          test -f _site/repo/dists/stable/InRelease
+          test -f _site/repo/dists/stable/Release.gpg
+
+          packages_file=_site/repo/dists/stable/main/binary-amd64/Packages
+          test -f "$packages_file"
+          grep -q '^Package: rustdesk$' "$packages_file"
+          grep -q '^Architecture: amd64$' "$packages_file"
+          while IFS= read -r filename; do
+            path="${filename#Filename: }"
+            path="${path#./}"
+            test -f "_site/$path"
+          done < <(grep '^Filename: ' "$packages_file")
+
+          if find _site/repo -type f \( \
+            -path '*/conf/*' -o \
+            -path '*/db/*' -o \
+            -name 'private.key' -o \
+            -name '*.gpg~' -o \
+            -name 'pubring.gpg' -o \
+            -name 'secring.gpg' \
+          \) | grep -q .; then
+            echo "APT deployment tree contains repository internals or private key material" >&2
+            exit 1
+          fi
+
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory _site &
+          server_pid=$!
+          trap 'kill $server_pid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8765/repo/dists/stable/InRelease >/dev/null && break
+            sleep 1
+          done
+
+          apt_root="$(mktemp -d)"
+          mkdir -p "$apt_root/lists/partial" "$apt_root/cache/archives/partial" "$apt_root/etc"
+          cp _site/public.gpg "$apt_root/rustdesk-client.gpg"
+          source_file="$apt_root/etc/rustdesk-client.list"
+          printf 'deb [signed-by=%s arch=amd64] http://127.0.0.1:8765/repo stable main\n' \
+            "$apt_root/rustdesk-client.gpg" > "$source_file"
+
+          apt-get update \
+            -o Dir::State::Lists="$apt_root/lists" \
+            -o Dir::Cache="$apt_root/cache" \
+            -o Dir::Etc::sourcelist="$source_file" \
+            -o Dir::Etc::sourceparts="-" \
+            -o APT::Get::ListCleanup="0" \
+            -o APT::Sandbox::User="root"
+          apt-cache policy rustdesk \
+            -o Dir::State::Lists="$apt_root/lists" | grep -Eq 'Candidate: [0-9]'
+
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
 
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
