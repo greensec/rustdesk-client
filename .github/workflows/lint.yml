@@ -1,0 +1,114 @@
+name: Lint
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Parse all workflow and action YAML
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import yaml
+
+          files = sorted(
+              list(pathlib.Path(".github").rglob("*.yml"))
+              + list(pathlib.Path(".github").rglob("*.yaml"))
+              + list(pathlib.Path("docs").glob("_*.yml"))
+              + list(pathlib.Path("docs/_data").glob("*.yml"))
+          )
+          if not files:
+              raise SystemExit("no YAML files found")
+          for path in files:
+              try:
+                  yaml.safe_load(path.read_text(encoding="utf-8"))
+              except yaml.YAMLError as exc:
+                  raise SystemExit(f"YAML parse failure in {path}: {exc}")
+              print(f"parsed {path}")
+          PY
+
+      - name: Install actionlint (pinned + hash-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint --version
+
+      - name: Run actionlint and shellcheck on workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/actionlint -shellcheck=shellcheck .github/workflows/*.yml
+
+      - name: Run zizmor
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install "zizmor==1.33.1"
+          zizmor --min-severity medium .github/workflows .github/actions
+
+      - name: Python compile, ruff and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts tests
+          python3 -m pip install "ruff==0.17.8" "pynacl==1.5.0"
+          ruff check scripts tests
+          python3 -m unittest discover -s tests -v
+
+      - name: Shell syntax and shellcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in scripts/*.sh; do
+            bash -n "$file"
+          done
+          shellcheck scripts/*.sh
+
+      - name: Check site JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check docs/assets/js/main.js
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          working-directory: docs
+          bundler-cache: true
+
+      - name: Build the Jekyll site
+        working-directory: docs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle exec jekyll build
