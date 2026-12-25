@@ -6,12 +6,16 @@ on:
       rustdesk_ref:
         description: "RustDesk tag, branch, or commit to build"
         required: true
-        default: "1.4.7"
       publish_release:
         description: "Create or update a GitHub Release with the built packages"
         required: true
         type: boolean
         default: true
+      allow_unsigned_updates:
+        description: "Allow a release without verified update metadata when update signing is not configured"
+        required: true
+        type: boolean
+        default: false
       release_tag:
         description: "GitHub Release tag to create (empty = rustdesk-client-<rustdesk_ref>-<run_number>)"
         required: false
@@ -53,7 +57,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
@@ -75,18 +79,215 @@ env:
 
 jobs:
 
+  preflight:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      resolved_ref: ${{ steps.resolve.outputs.resolved_ref }}
+      update_config_enabled: ${{ steps.update_decision.outputs.update_config_enabled }}
+      apt_repo_url: ${{ steps.apt_repo.outputs.apt_repo_url }}
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and resolve upstream ref
+        id: resolve
+        shell: bash
+        env:
+          RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BUILD_LINUX: ${{ inputs.build_linux }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_MACOS_X64: ${{ inputs.build_macos_x64 }}
+          BUILD_MACOS_ARM64: ${{ inputs.build_macos_arm64 }}
+          BUILD_ANDROID: ${{ inputs.build_android }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RUSTDESK_REF" ] || [[ "$RUSTDESK_REF" =~ [[:cntrl:][:space:]] ]] || [[ "$RUSTDESK_REF" == -* ]]; then
+            echo "rustdesk_ref must be a non-empty single-line ref without leading '-'" >&2
+            exit 1
+          fi
+          if ! git check-ref-format "refs/heads/$RUSTDESK_REF"; then
+            echo "Invalid rustdesk_ref: $RUSTDESK_REF" >&2
+            exit 1
+          fi
+
+          selected_count=0
+          for selected in "$BUILD_LINUX" "$BUILD_WINDOWS" "$BUILD_MACOS_X64" "$BUILD_MACOS_ARM64" "$BUILD_ANDROID"; do
+            [ "$selected" = "true" ] && selected_count=$((selected_count + 1))
+          done
+          if [ "$selected_count" -eq 0 ]; then
+            echo "At least one platform must be selected" >&2
+            exit 1
+          fi
+
+          if [ -n "$RELEASE_TAG" ]; then
+            if [[ "$RELEASE_TAG" =~ [[:cntrl:][:space:]] ]] || [[ "$RELEASE_TAG" == -* ]] || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+              echo "Invalid release_tag: $RELEASE_TAG" >&2
+              exit 1
+            fi
+          fi
+
+          remote=https://github.com/rustdesk/rustdesk.git
+          tag_refs="$(git ls-remote --tags "$remote" "refs/tags/$RUSTDESK_REF")"
+          branch_refs="$(git ls-remote --heads "$remote" "refs/heads/$RUSTDESK_REF")"
+          if [ -n "$tag_refs" ] && [ -n "$branch_refs" ]; then
+            echo "rustdesk_ref is ambiguous: it exists as both a tag and a branch" >&2
+            exit 1
+          fi
+
+          resolved_ref=""
+          if [ -n "$tag_refs" ]; then
+            resolved_ref="$(printf '%s\n' "$tag_refs" | awk -v ref="refs/tags/${RUSTDESK_REF}^{}" '$2 == ref { print $1; exit }')"
+            if [ -z "$resolved_ref" ]; then
+              resolved_ref="$(printf '%s\n' "$tag_refs" | awk -v ref="refs/tags/$RUSTDESK_REF" '$2 == ref { print $1; exit }')"
+            fi
+          elif [ -n "$branch_refs" ]; then
+            resolved_ref="$(printf '%s\n' "$branch_refs" | awk -v ref="refs/heads/$RUSTDESK_REF" '$2 == ref { print $1; exit }')"
+          elif [[ "$RUSTDESK_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            fetch_dir="$(mktemp -d)"
+            git -C "$fetch_dir" init -q
+            git -C "$fetch_dir" remote add origin "$remote"
+            git -C "$fetch_dir" fetch --depth=1 origin "$RUSTDESK_REF"
+            resolved_ref="$(git -C "$fetch_dir" rev-parse FETCH_HEAD)"
+            rm -rf "$fetch_dir"
+          else
+            echo "rustdesk_ref was not found as an upstream tag, branch, or commit" >&2
+            exit 1
+          fi
+
+          if [[ ! "$resolved_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unable to resolve rustdesk_ref to a commit SHA" >&2
+            exit 1
+          fi
+          if [ -n "$RELEASE_TAG" ] && [ "$RELEASE_TAG" = "$RUSTDESK_REF" ] && [ -z "$tag_refs" ]; then
+            echo "Automatic release dispatches require rustdesk_ref to be an exact upstream tag" >&2
+            exit 1
+          fi
+
+          echo "resolved_ref=$resolved_ref" >> "$GITHUB_OUTPUT"
+          echo "Resolved $RUSTDESK_REF to $resolved_ref"
+
+      - name: Validate public update configuration
+        id: update_public
+        shell: bash
+        env:
+          PUBLISH_RELEASE: "false"
+          ALLOW_UNSIGNED_UPDATES: ${{ inputs.allow_unsigned_updates }}
+          UPDATE_KEY_ID: ${{ vars.UPDATE_KEY_ID }}
+          UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
+        run: python3 scripts/validate_update_signing.py
+
+      - name: Install update-signing validator
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        run: python3 -m pip install --user "pynacl==1.5.0"
+
+      - name: Validate release update signing
+        id: update_signing
+        if: ${{ inputs.publish_release }}
+        shell: bash
+        env:
+          PUBLISH_RELEASE: "true"
+          ALLOW_UNSIGNED_UPDATES: ${{ inputs.allow_unsigned_updates }}
+          UPDATE_KEY_ID: ${{ vars.UPDATE_KEY_ID }}
+          UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: python3 scripts/validate_update_signing.py
+
+      - name: Export update configuration decision
+        id: update_decision
+        shell: bash
+        env:
+          PUBLIC_DECISION: ${{ steps.update_public.outputs.update_config_enabled }}
+          SIGNING_DECISION: ${{ steps.update_signing.outputs.update_config_enabled }}
+        run: |
+          set -euo pipefail
+          decision="$SIGNING_DECISION"
+          [ -n "$decision" ] || decision="$PUBLIC_DECISION"
+          if [ "$decision" != "true" ] && [ "$decision" != "false" ]; then
+            echo "Unable to determine update signing decision" >&2
+            exit 1
+          fi
+          echo "update_config_enabled=$decision" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve APT repository URL
+        id: apt_repo
+        shell: bash
+        env:
+          APT_REPO_URL: ${{ vars.APT_REPO_URL }}
+          PAGES_URL: ${{ vars.PAGES_URL }}
+          PAGES_BASEURL: ${{ vars.PAGES_BASEURL }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlsplit
+
+          url = os.environ.get("APT_REPO_URL", "").strip()
+          if not url:
+              # Keep the deb postinst repo in lockstep with the Pages site:
+              # APT_REPO_URL wins, then the PAGES_URL site URL, then the
+              # default GitHub Pages project/owner-site layout.
+              site = os.environ.get("PAGES_URL", "").strip()
+              if site:
+                  url = site.rstrip("/") + "/repo"
+              else:
+                  base = os.environ.get("PAGES_BASEURL", "").strip().strip("/")
+                  owner = os.environ["REPO_OWNER"]
+                  name = os.environ["REPO_NAME"]
+                  if not base and name.lower() != f"{owner.lower()}.github.io":
+                      base = name
+                  url = f"https://{owner}.github.io/{base + '/' if base else ''}repo"
+
+          parsed = urlsplit(url)
+          if (
+              parsed.scheme != "https"
+              or not parsed.hostname
+              or parsed.username is not None
+              or parsed.password is not None
+              or parsed.query
+              or parsed.fragment
+          ):
+              raise SystemExit(f"Invalid APT repo URL: {url!r}")
+          try:
+              parsed.port
+          except ValueError:
+              raise SystemExit(f"Invalid APT repo URL port: {url!r}") from None
+          if any(ch.isspace() for ch in url) or any(
+              ch in url for ch in ('"', "'", "\\", "$", "`", "(", ")", "{", "}", ";", "|", "<", ">")
+          ):
+              raise SystemExit(f"APT repo URL contains unsafe characters: {url!r}")
+          if not re.fullmatch(r"https://[A-Za-z0-9._:-]+/[A-Za-z0-9._~/%+-]*", url):
+              raise SystemExit(f"APT repo URL has unexpected shape: {url!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"apt_repo_url={url}\n")
+          print(f"APT repo URL: {url}")
+          PY
+
   generate_bridge:
+    needs: preflight
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-22.04"]' || '["self-hosted", "linux", "x64", "portainer-vps"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Compute bridge cache key
         id: bridge_key
         shell: bash
         env:
-          RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+          RUSTDESK_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           set -euo pipefail
 
@@ -101,7 +302,7 @@ jobs:
 
       - name: Restore generated bridge cache
         id: bridge_cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: bridge-artifact/
           key: ${{ steps.bridge_key.outputs.key }}
@@ -110,7 +311,7 @@ jobs:
         if: steps.bridge_cache.outputs.cache-hit != 'true'
         shell: bash
         env:
-          RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+          RUSTDESK_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           set -euo pipefail
 
@@ -165,11 +366,10 @@ jobs:
 
       - name: Setup Flutter for bridge generation
         if: steps.bridge_cache.outputs.cache-hit != 'true'
-        uses: subosito/flutter-action@v2
+        uses: ./.github/actions/setup-flutter
         with:
-          channel: stable
-          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
-          cache: true
+          target: linux
+          flutter_version: ${{ env.BRIDGE_FLUTTER_VERSION }}
 
       - name: Mark Flutter directory as safe for git
         if: steps.bridge_cache.outputs.cache-hit != 'true'
@@ -226,12 +426,13 @@ jobs:
           cp rustdesk/flutter/ios/Runner/bridge_generated.h bridge-artifact/flutter/ios/Runner/
 
       - name: Upload bridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bridge-artifact
           path: bridge-artifact/
 
   generate_bridge_flutter_3_44:
+    needs: preflight
     if: ${{ inputs.build_macos_arm64 }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-22.04"]' || '["self-hosted", "linux", "x64", "portainer-vps"]') }}
 
@@ -239,7 +440,7 @@ jobs:
       - name: Checkout RustDesk source
         shell: bash
         env:
-          RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+          RUSTDESK_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           set -euo pipefail
 
@@ -290,11 +491,10 @@ jobs:
           rustup default "${{ env.RUST_VERSION }}"
 
       - name: Setup Flutter for macOS ARM bridge generation
-        uses: subosito/flutter-action@v2
+        uses: ./.github/actions/setup-flutter
         with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
-          cache: true
+          target: linux
+          flutter_version: ${{ env.FLUTTER_MACOS_ARM_VERSION }}
 
       - name: Generate Flutter 3.44 bridge
         shell: bash
@@ -344,20 +544,20 @@ jobs:
           cp ./flutter/ios/Runner/bridge_generated.h ../bridge-artifact-flutter-3.44/flutter/ios/Runner/
 
       - name: Upload Flutter 3.44 bridge artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bridge-artifact-flutter-3.44
           path: bridge-artifact-flutter-3.44/
 
   linux:
-    needs: generate_bridge
+    needs: [preflight, generate_bridge]
     if: ${{ inputs.build_linux }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-22.04"]' || '["self-hosted", "linux", "x64"]') }}
     # Build inside an Ubuntu 20.04 container so the resulting .deb/.rpm is
     # linked against glibc 2.31 / libstdc++ 3.4.28, which lets it run on
     # older distributions such as Ubuntu 20.04 or Debian 11.
     container:
-      image: ${{ inputs.use_github_runners && 'ubuntu:20.04' || null }}
+      image: ${{ inputs.use_github_runners && 'ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214' || null }} # zizmor: ignore[unpinned-images] digest-pinned; null only selects the self-hosted host environment
       env:
         DEBIAN_FRONTEND: noninteractive
         TZ: Etc/UTC
@@ -387,11 +587,13 @@ jobs:
             zstd
 
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free Disk Space (Ubuntu)
         if: ${{ inputs.use_github_runners }}
-        uses: jlumbroso/free-disk-space@main
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
           android: true
@@ -400,9 +602,10 @@ jobs:
           large-packages: false
           docker-images: true
           swap-storage: false
+          preinstalled-runtimes: false
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -412,7 +615,7 @@ jobs:
             cargo-registry-${{ runner.os }}-
 
       - name: Cache vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ github.workspace }}/vcpkg
@@ -427,7 +630,7 @@ jobs:
       - name: Prepare RustDesk
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -440,10 +643,10 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
-          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
+          apt_repo_url: ${{ needs.preflight.outputs.apt_repo_url }}
           apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
@@ -490,6 +693,7 @@ jobs:
             libtool \
             python3 \
             python3-pip \
+            python3-venv \
             libssl-dev \
             libglib2.0-dev \
             libgtk-3-dev \
@@ -507,8 +711,11 @@ jobs:
             libpam0g-dev \
             libva-dev \
             libdrm-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
             libunwind-dev \
-            rpm
+            rpm \
+            cpio
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
@@ -532,7 +739,7 @@ jobs:
           git config --global --add safe.directory "$FLUTTER_ROOT"
 
       - name: Restore generated Flutter/Rust bridge
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: rustdesk/
@@ -552,12 +759,44 @@ jobs:
 
           cd rustdesk
 
+          has_drm=0
+          has_drm_wake=0
+          grep -Eq '^[[:space:]]*drm[[:space:]]*=' Cargo.toml && has_drm=1
+          grep -Eq '^[[:space:]]*drm-wake[[:space:]]*=' Cargo.toml && has_drm_wake=1
+          if [ "$has_drm" != "$has_drm_wake" ]; then
+            echo "RustDesk has partial DRM feature support; refusing an ambiguous build" >&2
+            exit 1
+          fi
+          rm -f .builder-drm-build .builder-features
+
+          if ! python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --print-features > .builder-features; then
+            echo "hwcodec,flutter,unix-file-copy-paste" > .builder-features
+            if [ "$has_drm" -eq 1 ]; then
+              echo "hwcodec,flutter,unix-file-copy-paste,drm,drm-wake" > .builder-features
+            fi
+          fi
+          features="$(cat .builder-features)"
+          if ! printf ',%s,' "$features" | grep -q ',drm,'; then
+            has_drm=0
+          fi
+
+          if [ "$has_drm" -eq 1 ]; then
+            touch .builder-drm-build
+            python3 -m venv .build-meson-venv
+            . .build-meson-venv/bin/activate
+            python -m pip install --disable-pip-version-check --no-input "meson==1.0.1"
+            meson --version
+            pkg-config --exists libdrm egl glesv2
+          fi
+
+          echo "Building RustDesk with features: $features"
           cargo build \
+            --locked \
             --lib \
-            --features hwcodec,flutter,unix-file-copy-paste \
+            --features "$features" \
             --release
 
-          python3 ./build.py --flutter --skip-cargo
+          python3 ./build.py --flutter --hwcodec --unix-file-copy-paste --skip-cargo
 
       - name: Build Linux RPM packages
         shell: bash
@@ -565,52 +804,162 @@ jobs:
           set -euo pipefail
 
           cd rustdesk
-          rm -rf "$HOME/rpmbuild" rpm-output
-          mkdir -p rpm-output
+          rpm_topdir="${GITHUB_WORKSPACE}/rpmbuild-linux"
+          rm -rf "$rpm_topdir" rpm-output
+          mkdir -p \
+            "$rpm_topdir/BUILD" \
+            "$rpm_topdir/BUILDROOT" \
+            "$rpm_topdir/RPMS" \
+            "$rpm_topdir/SOURCES" \
+            "$rpm_topdir/SPECS" \
+            "$rpm_topdir/SRPMS" \
+            rpm-output
 
           echo "Building Fedora/RHEL RPM package"
-          HBB="$PWD" rpmbuild ./res/rpm-flutter.spec -bb
-          find "$HOME/rpmbuild/RPMS" -type f -name "rustdesk*.rpm" \
-            -exec cp {} rpm-output/ \;
-
-          rm -rf "$HOME/rpmbuild"
-
-          echo "Building SUSE RPM package"
-          HBB="$PWD" rpmbuild ./res/rpm-flutter-suse.spec -bb
-          find "$HOME/rpmbuild/RPMS" -type f -name "rustdesk*.rpm" | while read -r rpm_file; do
-            base="$(basename "${rpm_file%.rpm}")"
-            cp "$rpm_file" "rpm-output/${base}-suse.rpm"
+          HBB="$PWD" rpmbuild --define "_topdir $rpm_topdir" ./res/rpm-flutter.spec -bb
+          find "$rpm_topdir/RPMS" -type f -name "rustdesk*.rpm" | while read -r rpm_file; do
+            if [ "$(rpm -qp --qf '%{NAME}' "$rpm_file")" = "rustdesk" ]; then
+              cp "$rpm_file" rpm-output/
+            fi
           done
 
-          find rpm-output -type f -name "*.rpm" -exec cp {} . \;
-          test -n "$(find rpm-output -type f -name '*.rpm' -print -quit)"
+          rm -rf "$rpm_topdir/BUILD" "$rpm_topdir/BUILDROOT" "$rpm_topdir/RPMS"
+
+          echo "Building SUSE RPM package"
+          HBB="$PWD" rpmbuild --define "_topdir $rpm_topdir" ./res/rpm-flutter-suse.spec -bb
+          find "$rpm_topdir/RPMS" -type f -name "rustdesk*.rpm" | while read -r rpm_file; do
+            if [ "$(rpm -qp --qf '%{NAME}' "$rpm_file")" = "rustdesk" ]; then
+              base="$(basename "${rpm_file%.rpm}")"
+              cp "$rpm_file" "rpm-output/${base}-suse.rpm"
+            fi
+          done
+
+          test "$(find rpm-output -maxdepth 1 -type f -name '*.rpm' | wc -l)" -eq 2
+          test "$(find rpm-output -maxdepth 1 -type f -name '*-suse.rpm' | wc -l)" -eq 1
           ls -la rpm-output
 
+      - name: Verify Linux packages
+        shell: bash
+        env:
+          CHECK_BASELINE: ${{ inputs.use_github_runners }}
+        run: |
+          set -euo pipefail
+
+          cd rustdesk
+          mapfile -t deb_files < <(find . -maxdepth 1 -type f -name '*.deb' -printf '%p\n' | sort)
+          if [ "${#deb_files[@]}" -ne 1 ]; then
+            printf 'Expected exactly one top-level DEB, found %s\n' "${#deb_files[@]}" >&2
+            printf '%s\n' "${deb_files[@]}" >&2
+            exit 1
+          fi
+
+          mapfile -t rpm_files < <(find rpm-output -maxdepth 1 -type f -name '*.rpm' -printf '%p\n' | sort)
+          if [ "${#rpm_files[@]}" -ne 2 ]; then
+            printf 'Expected Fedora/RHEL and SUSE RPMs, found %s\n' "${#rpm_files[@]}" >&2
+            printf '%s\n' "${rpm_files[@]}" >&2
+            exit 1
+          fi
+
+          drm_build=0
+          [ -f .builder-drm-build ] && drm_build=1
+          work_dir="$PWD/.package-verify"
+          rm -rf "$work_dir"
+          mkdir -p "$work_dir"
+
+          check_symbol_baseline() {
+            local file="$1" symbols symbol version max_version
+            if ! objdump -T "$file" >/dev/null 2>&1; then
+              return 0
+            fi
+            symbols="$(objdump -T "$file" | grep -oE 'GLIBC(XX)?_[0-9]+(\.[0-9]+)*' | sort -Vu || true)"
+            while IFS= read -r symbol; do
+              [ -n "$symbol" ] || continue
+              if [[ "$symbol" == GLIBCXX_* ]]; then
+                version="${symbol#GLIBCXX_}"
+                max_version="3.4.28"
+              else
+                version="${symbol#GLIBC_}"
+                max_version="2.31"
+              fi
+              if [ "$(printf '%s\n%s\n' "$version" "$max_version" | sort -V | tail -n 1)" != "$max_version" ]; then
+                echo "$file requires $symbol above the supported $max_version baseline" >&2
+                return 1
+              fi
+            done <<< "$symbols"
+          }
+
+          check_drm_package() {
+            local root="$1" lib_dir link_target so_count so_real
+            lib_dir="$root/usr/lib/rustdesk"
+            test -d "$lib_dir"
+            so_count="$(find "$lib_dir" -maxdepth 1 -type f -name 'libdrmtap.so.0.*' | wc -l)"
+            if [ "$so_count" -ne 1 ]; then
+              echo "Expected exactly one real libdrmtap.so.0.* in $lib_dir, found $so_count" >&2
+              return 1
+            fi
+            test -L "$lib_dir/libdrmtap.so.0"
+            link_target="$(readlink "$lib_dir/libdrmtap.so.0")"
+            so_real="$(find "$lib_dir" -maxdepth 1 -type f -name 'libdrmtap.so.0.*' -printf '%f\n')"
+            [ "$link_target" = "$so_real" ]
+
+            test -f "$root/usr/share/rustdesk/lib/librustdesk.so"
+            grep -aFq '/usr/lib/rustdesk/libdrmtap.so.0' "$root/usr/share/rustdesk/lib/librustdesk.so"
+            grep -aFq 'enable-drm-display-wake' "$root/usr/share/rustdesk/lib/librustdesk.so"
+          }
+
+          check_tree_baseline() {
+            local root="$1" file
+            [ "$CHECK_BASELINE" = "true" ] || return 0
+            while IFS= read -r file; do
+              check_symbol_baseline "$file"
+            done < <(find "$root/usr" -type f \( -name 'rustdesk' -o -name '*.so' -o -name '*.so.*' \) -print)
+          }
+
+          deb_root="$work_dir/deb-root"
+          dpkg-deb -x "${deb_files[0]}" "$deb_root"
+          if [ "$drm_build" -eq 1 ]; then
+            check_drm_package "$deb_root"
+          fi
+          check_tree_baseline "$deb_root"
+
+          for rpm_file in "${rpm_files[@]}"; do
+            rpm_root="$work_dir/rpm-$(basename "$rpm_file")"
+            mkdir -p "$rpm_root"
+            rpm2cpio "$rpm_file" | (cd "$rpm_root" && cpio -idm --quiet)
+            if [ "$drm_build" -eq 1 ]; then
+              check_drm_package "$rpm_root"
+            fi
+            check_tree_baseline "$rpm_root"
+          done
+
+          echo "Verified ${deb_files[0]} and ${#rpm_files[@]} RPM packages"
       - name: Collect artifacts
         uses: ./.github/actions/collect-artifacts
         with:
           target: linux
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-linux
           path: artifacts/
           if-no-files-found: error
 
   linux_appimage:
-    needs: linux
+    needs: [preflight, linux]
     if: ${{ inputs.build_linux }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-24.04"]' || '["self-hosted", "linux", "x64"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare RustDesk packaging tree
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -623,15 +972,15 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
-          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
+          apt_repo_url: ${{ needs.preflight.outputs.apt_repo_url }}
           apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
       - name: Download Linux packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rustdesk-linux
           path: linux-artifacts
@@ -643,12 +992,13 @@ jobs:
 
           sudo apt-get update
           sudo apt-get install -y libarchive-tools libfuse2 fakeroot squashfs-tools zsync python3-pip xz-utils
-          python3 -m pip install --user git+https://github.com/rustdesk-org/appimage-builder.git
+          python3 -m pip install --user git+https://github.com/rustdesk-org/appimage-builder.git@4ea36c95c6f3e29ff3c35807c1651ba353302f21
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
 
-          deb_file="$(find linux-artifacts -type f -name '*.deb' | head -n 1)"
-          test -n "$deb_file"
+          mapfile -t deb_files < <(find linux-artifacts -maxdepth 1 -type f -name '*.deb' | sort)
+          test "${#deb_files[@]}" -eq 1
+          deb_file="${deb_files[0]}"
 
           normalize_deb_payload_to_xz() {
             local input_deb="$1"
@@ -665,17 +1015,17 @@ jobs:
           normalize_deb_payload_to_xz "$deb_file" rustdesk/appimage/rustdesk.deb
           cd rustdesk/appimage
           appimage-builder --skip-tests --recipe ./AppImageBuilder-x86_64.yml
-          test -n "$(find . -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          test "$(find . -maxdepth 1 -type f -name '*.AppImage' | wc -l)" -eq 1
 
       - name: Upload AppImage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-linux-appimage
           path: rustdesk/appimage/*.AppImage
           if-no-files-found: error
 
   linux_flatpak:
-    needs: linux
+    needs: [preflight, linux]
     if: ${{ inputs.build_linux }}
     # NOTE: This job requires a privileged Docker container for flatpak/bwrap namespaces.
     # In Portainer, enable "Privileged mode" for the runner container, or add capability SYS_ADMIN.
@@ -683,12 +1033,14 @@ jobs:
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare RustDesk packaging tree
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -701,21 +1053,23 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
-          apt_repo_url: ${{ vars.APT_REPO_URL || format('https://{0}.github.io/{1}/repo', github.repository_owner, github.event.repository.name) }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
+          apt_repo_url: ${{ needs.preflight.outputs.apt_repo_url }}
           apt_repo_key: ${{ vars.APT_PUBLIC_KEY }}
           target: linux
 
       - name: Download Linux packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rustdesk-linux
           path: linux-artifacts
 
       - name: Build Flatpak package
         shell: bash
+        env:
+          RESOLVED_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           set -euo pipefail
 
@@ -727,8 +1081,9 @@ jobs:
             sudo chmod 666 /dev/fuse || true
           fi
 
-          deb_file="$(find linux-artifacts -type f -name '*.deb' | head -n 1)"
-          test -n "$deb_file"
+          mapfile -t deb_files < <(find linux-artifacts -maxdepth 1 -type f -name '*.deb' | sort)
+          test "${#deb_files[@]}" -eq 1
+          deb_file="${deb_files[0]}"
 
           normalize_deb_payload_to_xz() {
             local input_deb="$1"
@@ -746,36 +1101,42 @@ jobs:
           cd rustdesk/flatpak
 
           flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          git clone --depth=1 https://github.com/flathub/shared-modules.git shared-modules || true
+          rm -rf shared-modules
+          git init -q shared-modules
+          git -C shared-modules remote add origin https://github.com/flathub/shared-modules.git
+          git -C shared-modules fetch --depth=1 origin 34add58f536223b780a3c9f077980cdaa51fc81f
+          git -C shared-modules checkout -q FETCH_HEAD
           flatpak-builder --user --install-deps-from=flathub -y --force-clean --disable-rofiles-fuse --repo=repo ./build ./rustdesk.json
 
-          version_safe="$(echo '${{ inputs.rustdesk_ref }}' | tr '/ ' '--')"
+          version_safe="$(printf '%s' "$RESOLVED_REF" | sed 's#[^A-Za-z0-9._-]#-#g')"
           # Embed the Flathub runtime repo URL so `flatpak install` can fetch
           # the required org.freedesktop.Platform/x86_64/24.08 runtime when the
           # user does not already have it configured.
           flatpak build-bundle \
             --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
             ./repo "rustdesk-${version_safe}-x86_64.flatpak" com.rustdesk.RustDesk
-          test -n "$(find . -maxdepth 1 -type f -name '*.flatpak' -print -quit)"
+          test "$(find . -maxdepth 1 -type f -name '*.flatpak' | wc -l)" -eq 1
 
       - name: Upload Flatpak artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-linux-flatpak
           path: rustdesk/flatpak/*.flatpak
           if-no-files-found: error
 
   windows:
-    needs: generate_bridge
+    needs: [preflight, generate_bridge]
     if: ${{ inputs.build_windows }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["windows-2022"]' || '["self-hosted", "Windows", "X64"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -785,7 +1146,7 @@ jobs:
             cargo-registry-${{ runner.os }}-
 
       - name: Cache vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ github.workspace }}/vcpkg
@@ -797,7 +1158,7 @@ jobs:
       - name: Prepare RustDesk
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -810,9 +1171,9 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
           target: windows
 
       - name: Verify injection
@@ -822,7 +1183,7 @@ jobs:
           client_name: ${{ vars.CLIENT_NAME }}
 
       - name: Install LLVM and Clang on Windows
-        uses: KyleMayes/install-llvm-action@v1
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:
           version: ${{ env.LLVM_VERSION }}
 
@@ -840,7 +1201,7 @@ jobs:
           flutter_version: ${{ env.FLUTTER_VERSION }}
 
       - name: Restore generated Flutter/Rust bridge
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: rustdesk/
@@ -909,7 +1270,7 @@ jobs:
           }
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
 
       - name: Build and copy privacy-mode WindowInjection.dll
         shell: powershell
@@ -932,6 +1293,8 @@ jobs:
 
       - name: Package Windows portable executable
         shell: powershell
+        env:
+          RESOLVED_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -961,13 +1324,15 @@ jobs:
             $packerExe = $foundPacker.FullName
           }
 
-          $versionSafe = "${{ inputs.rustdesk_ref }}" -replace '[\\/:*?"<>| ]', '-'
+          $versionSafe = "$env:RESOLVED_REF" -replace '[^A-Za-z0-9._-]', '-'
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item $packerExe "dist\rustdesk-$versionSafe-windows-x86_64.exe" -Force
           Get-ChildItem "dist"
 
       - name: Build MSI
         shell: powershell
+        env:
+          RESOLVED_REF: ${{ needs.preflight.outputs.resolved_ref }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -982,7 +1347,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "msbuild failed with exit code $LASTEXITCODE" }
           Pop-Location
 
-          $versionSafe = "${{ inputs.rustdesk_ref }}" -replace '[\\/:*?"<>| ]', '-'
+          $versionSafe = "$env:RESOLVED_REF" -replace '[^A-Za-z0-9._-]', '-'
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Move-Item -Path "res\msi\Package\bin\x64\Release\en-us\Package.msi" `
             -Destination "dist\rustdesk-$versionSafe-windows-x86_64.msi" -Force
@@ -994,23 +1359,25 @@ jobs:
           target: windows
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-windows
           path: artifacts/
           if-no-files-found: error
 
   macos_x64:
-    needs: generate_bridge
+    needs: [preflight, generate_bridge]
     if: ${{ inputs.build_macos_x64 }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["macos-15-intel"]' || '["self-hosted", "macOS", "X64"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -1020,7 +1387,7 @@ jobs:
             cargo-registry-${{ runner.os }}-
 
       - name: Cache vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ github.workspace }}/vcpkg
@@ -1032,7 +1399,7 @@ jobs:
       - name: Prepare RustDesk
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -1045,9 +1412,9 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
           target: macos
 
       - name: Verify injection
@@ -1091,7 +1458,7 @@ jobs:
           flutter_version: ${{ env.FLUTTER_VERSION }}
 
       - name: Restore generated Flutter/Rust bridge
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: rustdesk/
@@ -1136,23 +1503,25 @@ jobs:
           target: macos
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-macos-x64
           path: artifacts/
           if-no-files-found: error
 
   macos_arm64:
-    needs: [generate_bridge, generate_bridge_flutter_3_44]
+    needs: [preflight, generate_bridge, generate_bridge_flutter_3_44]
     if: ${{ inputs.build_macos_arm64 }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["macos-15"]' || '["self-hosted", "macOS", "ARM64"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -1162,7 +1531,7 @@ jobs:
             cargo-registry-${{ runner.os }}-
 
       - name: Cache vcpkg
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ github.workspace }}/vcpkg
@@ -1174,7 +1543,7 @@ jobs:
       - name: Prepare RustDesk
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -1187,9 +1556,9 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
           target: macos
 
       - name: Verify injection
@@ -1237,7 +1606,7 @@ jobs:
         run: flutter config --no-enable-swift-package-manager
 
       - name: Restore generated Flutter/Rust bridge
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact-flutter-3.44
           path: rustdesk/
@@ -1292,24 +1661,26 @@ jobs:
           target: macos
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-macos-arm64
           path: artifacts/
           if-no-files-found: error
 
   android:
-    needs: generate_bridge
+    needs: [preflight, generate_bridge]
     if: ${{ inputs.build_android }}
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-22.04"]' || '["self-hosted", "linux", "x64"]') }}
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free Disk Space (Ubuntu)
         if: ${{ inputs.use_github_runners }}
-        uses: jlumbroso/free-disk-space@main
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
           android: false
@@ -1318,9 +1689,10 @@ jobs:
           large-packages: false
           docker-images: true
           swap-storage: false
+          preinstalled-runtimes: false
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -1332,7 +1704,7 @@ jobs:
       - name: Prepare RustDesk
         uses: ./.github/actions/prepare-rustdesk
         with:
-          rustdesk_ref: ${{ inputs.rustdesk_ref }}
+          rustdesk_ref: ${{ needs.preflight.outputs.resolved_ref }}
           host: ${{ secrets.RENDEZVOUS_SERVER }}
           relay: ${{ secrets.RELAY_SERVER }}
           api: ${{ secrets.API_SERVER }}
@@ -1345,9 +1717,9 @@ jobs:
           website_url: ${{ vars.WEBSITE_URL || 'https://rustdesk.com' }}
           privacy_url: ${{ vars.PRIVACY_URL || 'https://rustdesk.com/privacy' }}
           client_config: ${{ vars.CLIENT_CONFIG }}
-          update_repo: ${{ github.repository }}
-          update_key_id: ${{ vars.UPDATE_KEY_ID }}
-          update_pubkey: ${{ vars.UPDATE_PUBKEY }}
+          update_repo: ${{ needs.preflight.outputs.update_config_enabled == 'true' && github.repository || '' }}
+          update_key_id: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_KEY_ID || '' }}
+          update_pubkey: ${{ needs.preflight.outputs.update_config_enabled == 'true' && vars.UPDATE_PUBKEY || '' }}
           target: android
 
       - name: Verify injection
@@ -1408,13 +1780,13 @@ jobs:
           flutter_version: ${{ env.FLUTTER_VERSION }}
 
       - name: Restore generated Flutter/Rust bridge
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bridge-artifact
           path: rustdesk/
 
       - name: Setup NDK
-        uses: nttld/setup-ndk@v1
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
         id: setup-ndk
         with:
           ndk-version: ${{ env.NDK_VERSION }}
@@ -1596,7 +1968,7 @@ jobs:
           target: android
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustdesk-android
           path: artifacts/
@@ -1604,6 +1976,9 @@ jobs:
 
   publish_release:
     needs:
+      - preflight
+      - generate_bridge
+      - generate_bridge_flutter_3_44
       - linux
       - linux_appimage
       - linux_flatpak
@@ -1612,7 +1987,7 @@ jobs:
       - macos_arm64
       - android
     runs-on: ${{ fromJSON(inputs.use_github_runners && '["ubuntu-latest"]' || '["self-hosted", "linux", "x64"]') }}
-    if: ${{ always() && !cancelled() && inputs.publish_release && (!inputs.build_linux || (needs.linux.result == 'success' && needs.linux_appimage.result == 'success' && needs.linux_flatpak.result == 'success')) && (!inputs.build_windows || needs.windows.result == 'success') && (!inputs.build_macos_x64 || needs.macos_x64.result == 'success') && (!inputs.build_macos_arm64 || needs.macos_arm64.result == 'success') && (!inputs.build_android || needs.android.result == 'success') }}
+    if: ${{ always() && !cancelled() && inputs.publish_release && needs.preflight.result == 'success' && needs.generate_bridge.result == 'success' && (!inputs.build_linux || (needs.linux.result == 'success' && needs.linux_appimage.result == 'success' && needs.linux_flatpak.result == 'success')) && (!inputs.build_windows || needs.windows.result == 'success') && (!inputs.build_macos_x64 || needs.macos_x64.result == 'success') && (!inputs.build_macos_arm64 || (needs.generate_bridge_flutter_3_44.result == 'success' && needs.macos_arm64.result == 'success')) && (!inputs.build_android || needs.android.result == 'success') }}
     outputs:
       tag: ${{ steps.stage_release_assets.outputs.tag }}
       title: ${{ steps.stage_release_assets.outputs.title }}
@@ -1623,10 +1998,12 @@ jobs:
 
     steps:
       - name: Checkout builder repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: rustdesk-*
           path: downloaded-artifacts
@@ -1746,31 +2123,14 @@ jobs:
             printf 'rustdesk-client-%s-%s-%s' "$safe_ref" "$safe_artifact_name" "$safe_base"
           }
 
-          dedupe_release_asset_path() {
-            local path="$1"
-            local stem ext n
-
-            if [[ "$path" == *.tar.gz ]]; then
-              stem="${path%.tar.gz}"
-              ext=".tar.gz"
-            else
-              stem="${path%.*}"
-              ext=".${path##*.}"
-            fi
-
-            n=2
-            while [ -e "$path" ]; do
-              path="${stem}-${n}${ext}"
-              n=$((n + 1))
-            done
-
-            echo "$path"
-          }
-
           while IFS= read -r -d '' file; do
             artifact_name="$(basename "$(dirname "$file")")"
             asset_name="$(normalized_release_asset_name "$file" "$artifact_name")"
-            dest="$(dedupe_release_asset_path "release-assets/${asset_name}")"
+            dest="release-assets/${asset_name}"
+            if [ -e "$dest" ]; then
+              echo "Ambiguous staged release asset name: $asset_name" >&2
+              exit 1
+            fi
             cp "$file" "$dest"
           done < <(find downloaded-artifacts -type f -print0 | sort -z)
 
@@ -1778,6 +2138,42 @@ jobs:
           if [ "$asset_count" -eq 0 ]; then
             echo "No release assets were downloaded from build jobs." >&2
             exit 1
+          fi
+
+          count_assets() {
+            find release-assets -maxdepth 1 -type f -name "$1" | wc -l | tr -d ' '
+          }
+
+          require_asset_count() {
+            local pattern="$1"
+            local expected="$2"
+            local actual
+            actual="$(count_assets "$pattern")"
+            if [ "$actual" -ne "$expected" ]; then
+              echo "Expected $expected release asset(s) matching '$pattern', found $actual" >&2
+              exit 1
+            fi
+          }
+
+          if [ "$BUILD_LINUX" = "true" ]; then
+            require_asset_count '*-linux-x86_64.deb' 1
+            require_asset_count '*-linux-x86_64.AppImage' 1
+            require_asset_count '*-linux-x86_64.flatpak' 1
+            require_asset_count '*-linux-x86_64*.rpm' 2
+            require_asset_count '*-linux-x86_64-suse.rpm' 1
+          fi
+          if [ "$BUILD_WINDOWS" = "true" ]; then
+            require_asset_count '*-windows-x86_64.exe' 1
+            require_asset_count '*-windows-x86_64.msi' 1
+          fi
+          if [ "$BUILD_MACOS_X64" = "true" ]; then
+            require_asset_count '*-macos-x86_64.dmg' 1
+          fi
+          if [ "$BUILD_MACOS_ARM64" = "true" ]; then
+            require_asset_count '*-macos-arm64.dmg' 1
+          fi
+          if [ "$BUILD_ANDROID" = "true" ]; then
+            require_asset_count '*-android-*.apk' 3
           fi
 
           release_tag="$INPUT_RELEASE_TAG"
@@ -1831,14 +2227,17 @@ jobs:
           ${os_text}
           EOF
 
-          echo "tag=${release_tag}" >> "$GITHUB_OUTPUT"
-          echo "title=${release_title}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${INPUT_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${release_tag}"
+            echo "title=${release_title}"
+            echo "prerelease=${INPUT_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Release assets staged:"
           find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
 
       - name: Generate signed update metadata
+        if: ${{ needs.preflight.outputs.update_config_enabled == 'true' }}
         shell: bash
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -1847,23 +2246,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$UPDATE_SIGNING_KEY" ] || [ -z "$UPDATE_KEY_ID" ]; then
-            echo "::warning::UPDATE_SIGNING_KEY/UPDATE_KEY_ID not set; skipping signed update metadata. In-app auto-update will not work."
-            exit 0
-          fi
-
           python3 -m pip install "pynacl==1.5.0"
           python3 scripts/generate_update_metadata.py \
             --assets-dir release-assets \
             --tag "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --key-id "$UPDATE_KEY_ID" \
-            --signing-key "$UPDATE_SIGNING_KEY"
+            --key-id "$UPDATE_KEY_ID"
 
       - name: Create or update GitHub Release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.stage_release_assets.outputs.tag }}
           RELEASE_TITLE: ${{ steps.stage_release_assets.outputs.title }}
           RELEASE_PRERELEASE: ${{ steps.stage_release_assets.outputs.prerelease }}
@@ -1877,7 +2270,33 @@ jobs:
             prerelease_args+=(--prerelease)
           fi
 
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          release_json="$(mktemp)"
+          lookup_log="$(mktemp)"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,assets >"$release_json" 2>"$lookup_log"; then
+            python3 - "$release_json" <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          release = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if release.get("isDraft"):
+              print(f"Refusing to update draft release {os.environ['RELEASE_TAG']}", file=sys.stderr)
+              raise SystemExit(1)
+          staged = {path.name for path in pathlib.Path("release-assets").iterdir() if path.is_file()}
+          stale = sorted(
+              asset.get("name") for asset in release.get("assets", [])
+              if asset.get("name") not in staged
+          )
+          if stale:
+              print(
+                  "Refusing partial release update; existing assets are not staged: "
+                  + ", ".join(stale),
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          PY
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
             # upload --clobber does not touch the prerelease flag; a stale
             # prerelease under a semver tag would stay invisible to the client
@@ -1888,6 +2307,11 @@ jobs:
               gh release edit "$RELEASE_TAG" --prerelease=false --repo "$GITHUB_REPOSITORY"
             fi
           else
+            if ! grep -qi 'release not found\|not found' "$lookup_log"; then
+              cat "$lookup_log" >&2
+              echo "Unable to confirm whether release $RELEASE_TAG exists" >&2
+              exit 1
+            fi
             gh release create "$RELEASE_TAG" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
@@ -1895,6 +2319,200 @@ jobs:
               --notes-file release-notes.md \
               "${prerelease_args[@]}"
           fi
+  build_status_issue:
+    needs:
+      - preflight
+      - generate_bridge
+      - generate_bridge_flutter_3_44
+      - linux
+      - linux_appimage
+      - linux_flatpak
+      - windows
+      - macos_x64
+      - macos_arm64
+      - android
+      - publish_release
+    if: ${{ always() && inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    concurrency:
+      group: build-status-${{ inputs.rustdesk_ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUSTDESK_REF: ${{ inputs.rustdesk_ref }}
+      BUILD_LINUX: ${{ inputs.build_linux }}
+      BUILD_WINDOWS: ${{ inputs.build_windows }}
+      BUILD_MACOS_X64: ${{ inputs.build_macos_x64 }}
+      BUILD_MACOS_ARM64: ${{ inputs.build_macos_arm64 }}
+      BUILD_ANDROID: ${{ inputs.build_android }}
+      NEEDS_JSON: ${{ toJSON(needs) }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+    steps:
+      - name: Update build status issue
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_url = os.environ["RUN_URL"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+          raw_ref = os.environ["RUSTDESK_REF"]
+          issue_ref = re.sub(r"\s+", "-", raw_ref)
+          needs = json.loads(os.environ["NEEDS_JSON"])
+
+          selected = {
+              "linux": os.environ["BUILD_LINUX"] == "true",
+              "windows": os.environ["BUILD_WINDOWS"] == "true",
+              "macos_x64": os.environ["BUILD_MACOS_X64"] == "true",
+              "macos_arm64": os.environ["BUILD_MACOS_ARM64"] == "true",
+              "android": os.environ["BUILD_ANDROID"] == "true",
+          }
+          required = ["preflight", "generate_bridge"]
+          if selected["linux"]:
+              required += ["linux", "linux_appimage", "linux_flatpak"]
+          if selected["windows"]:
+              required.append("windows")
+          if selected["macos_x64"]:
+              required.append("macos_x64")
+          if selected["macos_arm64"]:
+              required += ["generate_bridge_flutter_3_44", "macos_arm64"]
+          if selected["android"]:
+              required.append("android")
+          required.append("publish_release")
+
+          results = {job: needs.get(job, {}).get("result", "skipped") for job in required}
+          failed = [job for job in required if results[job] in {"failure", "cancelled"}]
+          skipped = [job for job in required if results[job] == "skipped"]
+          successful = [job for job in required if results[job] == "success"]
+          success = not failed and not skipped
+          first_failure = failed[0] if failed else None
+
+          status_marker = "rustdesk-client-build-status:"
+          failure_marker = "rustdesk-client-build-failure:"
+          run_marker = f"rustdesk-client-build-run:{run_id}"
+          title = f"Build failing for RustDesk {issue_ref}"
+
+          def gh_json(args, payload=None):
+              command = ["gh", "api", *args]
+              if payload is not None:
+                  command += ["--input", "-"]
+                  data = json.dumps(payload).encode()
+              else:
+                  data = None
+              proc = subprocess.run(command, input=data, capture_output=True, check=False)
+              if proc.returncode != 0:
+                  sys.stderr.write(proc.stderr.decode(errors="replace"))
+                  raise SystemExit(proc.returncode)
+              if not proc.stdout.strip():
+                  return None
+              return json.loads(proc.stdout)
+
+          def paginated(path):
+              pages = gh_json(["--paginate", "--slurp", path])
+              return [item for page in pages for item in page]
+
+          issues = paginated(f"repos/{repo}/issues?state=open&per_page=100")
+          matches = [
+              issue for issue in issues
+              if issue.get("title") == title
+              and "pull_request" not in issue
+              and status_marker in (issue.get("body") or "")
+          ]
+          issue = matches[0] if matches else None
+
+          def comments_for(number):
+              return paginated(f"repos/{repo}/issues/{number}/comments?per_page=100")
+
+          def comment(number, body):
+              return gh_json(
+                  ["--method", "POST", f"repos/{repo}/issues/{number}/comments"],
+                  {"body": body},
+              )
+
+          def result_lines():
+              lines = []
+              for job in required:
+                  lines.append(f"- `{job}`: `{results[job]}`")
+              return "\n".join(lines)
+
+          if not success:
+              if first_failure:
+                  summary = f"First failing prerequisite: `{first_failure}`."
+              else:
+                  summary = "The run did not complete successfully."
+              if skipped:
+                  summary += " Downstream skipped jobs: " + ", ".join(f"`{job}`" for job in skipped) + "."
+              failure_data = {
+                  "ref": issue_ref,
+                  "failed_jobs": failed,
+                  "required_jobs": required,
+              }
+              body = (
+                  f"<!-- {status_marker}{json.dumps({'ref': issue_ref, 'failed_jobs': failed}, separators=(',', ':'))} -->\n"
+                  f"<!-- {failure_marker}{json.dumps(failure_data, separators=(',', ':'))} -->\n"
+                  f"<!-- {run_marker} -->\n\n"
+                  f"The automated release build failed on attempt {run_attempt}.\n\n"
+                  f"{summary}\n\n"
+                  f"Run: {run_url}\n\n"
+                  f"Results:\n{result_lines()}"
+              )
+              if issue is None:
+                  gh_json(
+                      ["--method", "POST", f"repos/{repo}/issues"],
+                      {"title": title, "body": body},
+                  )
+                  print(f"Created build status issue for {issue_ref}")
+                  raise SystemExit(0)
+              comments = comments_for(issue["number"])
+              if any(run_marker in (item.get("body") or "") for item in comments):
+                  print("Build status for this run was already reported")
+                  raise SystemExit(0)
+              comment(issue["number"], body)
+              print(f"Commented on build status issue #{issue['number']}")
+              raise SystemExit(0)
+
+          if issue is None:
+              print("No open automated build issue matched this ref")
+              raise SystemExit(0)
+
+          bodies = [issue.get("body") or ""]
+          bodies.extend(item.get("body") or "" for item in comments_for(issue["number"]))
+          reported_failed = set()
+          pattern = re.compile(re.escape(failure_marker) + r"(\{.*?\})")
+          for body in bodies:
+              for match in pattern.finditer(body):
+                  try:
+                      reported_failed.update(json.loads(match.group(1)).get("failed_jobs", []))
+                  except json.JSONDecodeError:
+                      continue
+          if not reported_failed.issubset(set(successful)):
+              print(
+                  "Successful run does not cover all reported failures; "
+                  "leaving the automated issue open"
+              )
+              raise SystemExit(0)
+
+          comment(
+              issue["number"],
+              f"Build recovered on attempt {run_attempt}.\n\nRun: {run_url}",
+          )
+          gh_json(
+              ["--method", "PATCH", f"repos/{repo}/issues/{issue['number']}"],
+              {"state": "closed"},
+          )
+          print(f"Closed recovered build status issue #{issue['number']}")
+          PY
+
   update_pages:
     needs: publish_release
     if: ${{ always() && !cancelled() && needs.publish_release.result == 'success' }}
@@ -1905,11 +2523,15 @@ jobs:
     steps:
       - name: Trigger pages workflow
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.publish_release.outputs.tag }}
+          RELEASE_TITLE: ${{ needs.publish_release.outputs.title }}
+          RELEASE_PRERELEASE: ${{ needs.publish_release.outputs.prerelease }}
         run: |
           set -euo pipefail
           gh workflow run pages.yml \
-            --repo "${{ github.repository }}" \
-            -f release_tag="${{ needs.publish_release.outputs.tag }}" \
-            -f release_title="${{ needs.publish_release.outputs.title }}" \
-            -f release_prerelease="${{ needs.publish_release.outputs.prerelease }}"
+            --repo "$TARGET_REPO" \
+            -f release_tag="$RELEASE_TAG" \
+            -f release_title="$RELEASE_TITLE" \
+            -f release_prerelease="$RELEASE_PRERELEASE"
