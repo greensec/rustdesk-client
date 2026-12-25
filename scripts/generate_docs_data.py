@@ -60,8 +60,10 @@ def latest_release(repo: str) -> dict:
             "api",
             f"repos/{repo}/releases",
             "--jq",
-            "(map(select(.draft == false and .prerelease == false))[0]) "
-            "// (map(select(.draft == false))[0]) // {}",
+            (
+                "(map(select(.draft == false and .prerelease == false))[0]) "
+                "// (map(select(.draft == false))[0]) // {}"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -126,6 +128,7 @@ def generate_release_yml() -> None:
     release = {
         "tag": tag,
         "title": title,
+        "url": f"https://github.com/{repo}/releases/tag/{tag}",
         "prerelease": prerelease,
         "assets": {"linux": [], "windows": [], "macos": [], "android": []},
         "upstream_macos": {
@@ -151,10 +154,10 @@ def generate_release_yml() -> None:
         asset_data = json.loads(result.stdout)
         for a in asset_data.get("assets", []):
             name = a["name"].lower()
-            item = {"name": a["name"], "url": a["url"]}
+            item = {"name": a["name"], "url": a.get("browser_download_url") or a["url"]}
             if "linux" in name or name.endswith((".deb", ".rpm", ".appimage", ".flatpak")):
                 release["assets"]["linux"].append(item)
-            elif "windows" in name or name.endswith(".exe") or name.endswith(".msi"):
+            elif "windows" in name or name.endswith((".exe", ".msi")):
                 release["assets"]["windows"].append(item)
             elif "macos" in name or name.endswith((".dmg", ".pkg")):
                 release["assets"]["macos"].append(item)
@@ -164,34 +167,50 @@ def generate_release_yml() -> None:
         print(exc.stderr.strip())
         raise
 
-    # Upstream macOS URLs (constructed from known RustDesk release naming)
+    # Upstream fallback downloads (macOS/Android are not built by this repo).
+    # Only advertise names that really exist on the upstream release; a naming
+    # or version drift must not produce dead links on the site.
     upstream_version = rustdesk_ref.lstrip("v")
-    base_url = f"https://github.com/rustdesk/rustdesk/releases/download/{upstream_version}"
-    release["upstream_macos"]["x64"] = {
-        "name": f"rustdesk-{upstream_version}-x86_64.dmg",
-        "url": f"{base_url}/rustdesk-{upstream_version}-x86_64.dmg",
-    }
-    release["upstream_macos"]["arm64"] = {
-        "name": f"rustdesk-{upstream_version}-aarch64.dmg",
-        "url": f"{base_url}/rustdesk-{upstream_version}-aarch64.dmg",
-    }
+    upstream_repo = "rustdesk/rustdesk"
+    upstream_asset_names = set()
+    try:
+        result = subprocess.run(
+            [
+                "gh",
+                "api",
+                f"repos/{upstream_repo}/releases/tags/{upstream_version}",
+                "--jq",
+                ".assets[].name",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        upstream_asset_names = {
+            line.strip() for line in result.stdout.splitlines() if line.strip()
+        }
+    except subprocess.CalledProcessError as exc:
+        print(
+            f"::warning::could not list upstream {upstream_repo}@{upstream_version} "
+            f"assets: {exc.stderr.strip()}"
+        )
 
-    release["upstream_android"]["arm64"] = {
-        "name": f"rustdesk-{upstream_version}-aarch64-signed.apk",
-        "url": f"{base_url}/rustdesk-{upstream_version}-aarch64-signed.apk",
+    base_url = f"https://github.com/{upstream_repo}/releases/download/{upstream_version}"
+    candidates = {
+        ("upstream_macos", "x64"): f"rustdesk-{upstream_version}-x86_64.dmg",
+        ("upstream_macos", "arm64"): f"rustdesk-{upstream_version}-aarch64.dmg",
+        ("upstream_android", "arm64"): f"rustdesk-{upstream_version}-aarch64-signed.apk",
+        ("upstream_android", "arm32"): f"rustdesk-{upstream_version}-armv7-signed.apk",
+        ("upstream_android", "x64"): f"rustdesk-{upstream_version}-x86_64-signed.apk",
+        ("upstream_android", "universal"): f"rustdesk-{upstream_version}-universal-signed.apk",
     }
-    release["upstream_android"]["arm32"] = {
-        "name": f"rustdesk-{upstream_version}-armv7-signed.apk",
-        "url": f"{base_url}/rustdesk-{upstream_version}-armv7-signed.apk",
-    }
-    release["upstream_android"]["x64"] = {
-        "name": f"rustdesk-{upstream_version}-x86_64-signed.apk",
-        "url": f"{base_url}/rustdesk-{upstream_version}-x86_64-signed.apk",
-    }
-    release["upstream_android"]["universal"] = {
-        "name": f"rustdesk-{upstream_version}-universal-signed.apk",
-        "url": f"{base_url}/rustdesk-{upstream_version}-universal-signed.apk",
-    }
+    for (section, arch), asset_name in candidates.items():
+        if upstream_asset_names and asset_name not in upstream_asset_names:
+            print(f"::warning::upstream asset missing, not advertised: {asset_name}")
+            continue
+        if not upstream_asset_names:
+            print(f"::warning::upstream assets unknown, advertising unverified: {asset_name}")
+        release[section][arch] = {"name": asset_name, "url": f"{base_url}/{asset_name}"}
 
     out = pathlib.Path("docs/_data/release.yml")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +218,7 @@ def generate_release_yml() -> None:
         f.write("# Auto-generated by CI. Do not edit manually.\n")
         f.write(f"tag: {yaml_string(release['tag'])}\n")
         f.write(f"title: {yaml_string(release['title'])}\n")
+        f.write(f"url: {yaml_string(release['url'])}\n")
         f.write(f"prerelease: {str(release['prerelease']).lower()}\n")
         f.write("assets:\n")
         for plat in ("linux", "windows", "macos", "android"):
@@ -238,6 +258,8 @@ def generate_config_yml() -> None:
         for k, v in cfg.items():
             f.write(f"{k}: {yaml_string(v)}\n")
         f.write(f"imprint_url: {yaml_string(os.environ.get('IMPRINT_URL', ''))}\n")
+        apt_enabled = os.environ.get("APT_REPO_ENABLED", "true").lower() == "true"
+        f.write(f"apt_enabled: {str(apt_enabled).lower()}\n")
 
     # Generate static SVG QR code for server-side rendering
     try:
