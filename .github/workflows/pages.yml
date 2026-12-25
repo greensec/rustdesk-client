@@ -229,6 +229,15 @@ jobs:
           from urllib.parse import urlsplit
 
           raw_url = os.environ.get("PAGES_URL") or os.environ["ACTION_BASE_URL"]
+          if (
+              not os.environ.get("PAGES_URL")
+              and raw_url.startswith("http://")
+              and (urlsplit(raw_url).hostname or "").endswith(".github.io")
+          ):
+              # configure-pages reports http until HTTPS enforcement is enabled,
+              # which requires a first successful deployment. github.io always
+              # serves TLS, so upgrading the detected origin is safe.
+              raw_url = "https://" + raw_url[len("http://") :]
           parsed = urlsplit(raw_url)
           if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
               raise SystemExit(f"Invalid Pages URL: {raw_url!r}")
