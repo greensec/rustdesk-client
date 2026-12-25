@@ -6,3 +6,4 @@ relay_server: "rustdesk.greensec.de"
 api_server: "https://rustdesk.greensec.de"
 key: "mDrQSAywP7YeMQrpqBA3biuxVoV8dtfRk2w6s11B3QY="
 imprint_url: ""
+apt_enabled: true

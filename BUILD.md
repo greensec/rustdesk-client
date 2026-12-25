@@ -153,9 +153,11 @@ Download and configure the runner (get a fresh registration token from the GitHu
 
 ```bash
 mkdir -p ~/actions-runner && cd ~/actions-runner
-curl -o actions-runner-osx-x64-2.334.0.tar.gz \
-  -L https://github.com/actions/runner/releases/download/v2.334.0/actions-runner-osx-x64-2.334.0.tar.gz
-tar xzf actions-runner-osx-x64-2.334.0.tar.gz
+# Download the latest runner package (https://github.com/actions/runner/releases/latest)
+RUNNER_URL=$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest \
+  | python3 -c 'import json,sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith("osx-x64.tar.gz")))')
+curl -o actions-runner-osx-x64.tar.gz -L "$RUNNER_URL"
+tar xzf actions-runner-osx-x64.tar.gz
 
 ./config.sh \
   --url https://github.com/greensec/rustdesk-client \
@@ -346,11 +348,13 @@ Download and configure the runner (get a fresh registration token from the GitHu
 # Create runner directory
 New-Item -ItemType Directory -Force -Path C:\actions-runner | Set-Location
 
-# Download runner (check for latest version at https://github.com/actions/runner/releases)
-Invoke-WebRequest -Uri "https://github.com/actions/runner/releases/download/v2.334.0/actions-runner-win-x64-2.334.0.zip" -OutFile "actions-runner-win-x64-2.334.0.zip"
+# Download the latest runner package (https://github.com/actions/runner/releases/latest)
+$asset = (Invoke-RestMethod https://api.github.com/repos/actions/runner/releases/latest).assets `
+  | Where-Object { $_.name -like "*win-x64.zip" } | Select-Object -First 1
+Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "actions-runner-win-x64.zip"
 
 # Extract
-Expand-Archive -Path "actions-runner-win-x64-2.334.0.zip" -DestinationPath . -Force
+Expand-Archive -Path "actions-runner-win-x64.zip" -DestinationPath . -Force
 
 # Configure
 .\config.cmd `

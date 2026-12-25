@@ -25,9 +25,16 @@ This repository automates the build and packaging of a customized [RustDesk](htt
 ├── .github/
 │   ├── actions/           # Reusable composite actions (prepare, build, collect)
 │   └── workflows/
-│       └── build.yml      # Main build & release workflow
+│       ├── build.yml            # Main build & release workflow
+│       ├── pages.yml            # GitHub Pages site + signed APT repository
+│       ├── upstream-monitor.yml # Daily check for new upstream RustDesk releases
+│       └── lint.yml             # YAML/actionlint/zizmor/ruff/shellcheck checks
 ├── scripts/
-│   └── configure_rustdesk.py   # Injection logic for config & branding
+│   ├── configure_rustdesk.py        # Injection logic for config & branding
+│   ├── generate_update_metadata.py  # Signed update manifest generator
+│   ├── generate_docs_data.py        # Pages site data generator
+│   ├── gen-signing-key.sh           # APT repository GPG keypair helper
+│   └── gen-update-signing-key.sh    # Update-metadata ed25519 keypair helper
 ├── branding/              # Custom icons, logos, and assets (optional)
 └── BUILD.md               # macOS self-hosted runner setup instructions
 ```
@@ -49,6 +56,11 @@ Set these as **repository secrets** (`Settings → Secrets and variables → Sec
 | `RELAY_SERVER` | Relay server (`hbbr`) host or IP (optional) | `relay.example.com` |
 | `API_SERVER` | API server for Pro login / web console (optional) | `https://api.example.com` |
 | `RS_PUB_KEY` | Public key from `id_ed25519.pub` (injected as custom server key, upstream network key is kept) | `1Mf5l...` |
+
+None of these values are confidential: the server hostnames and public key are
+baked into the published client and are also rendered on the Pages download
+site as an importable server-config string and QR code (`docs/_data/config.yml`).
+They are stored as secrets only to keep them out of logs and forks' defaults.
 
 ## Variables
 
@@ -106,7 +118,15 @@ In-app verified updates require one secret and two repository variables:
 | `UPDATE_KEY_ID` | variable | Key identifier embedded in the client and metadata |
 | `UPDATE_PUBKEY` | variable | Base64-encoded ed25519 public key corresponding to `UPDATE_SIGNING_KEY` |
 
-Generate a key pair locally with Python and PyNaCl, store the seed in `UPDATE_SIGNING_KEY`, and store the verify key in `UPDATE_PUBKEY`.
+Generate a key pair with `scripts/gen-update-signing-key.sh` (requires Python 3
+with PyNaCl). It writes the base64 seed to the gitignored
+`.secret/update-signing.key` (mode 0600), prints the public key and derived key
+ID, and uploads all three values when run with `--upload`.
+
+Release builds (`publish_release: true`) refuse to run unless either the full
+signing trio is configured or the `allow_unsigned_updates` waiver is set
+explicitly. Unsigned releases still publish, but clients will not be able to
+verify in-app update metadata.
 
 ### APT repository
 
@@ -121,12 +141,23 @@ Required configuration:
 |------|------|-------------|
 | `APT_SIGNING_KEY` | secret | ASCII-armored GPG private key used to sign the repository metadata |
 | `APT_PUBLIC_KEY` | variable | ASCII-armored GPG public key embedded in the deb and published as `public.key` |
-| `APT_REPO_URL` | variable | Optional override for the repository base URL; defaults to the fork's GitHub Pages `repo/` path |
+| `APT_REPO_URL` | variable | Optional override for the repository base URL; defaults to `repo/` under the Pages site URL (`PAGES_URL`, else the fork's `github.io` site) |
 
-`scripts/gen-signing-key.sh` generates a dedicated keypair, writes it to the
-gitignored `.secret/` directory, exports `public.key`, and uploads both values
-with `gh`. Rotate by deleting `.secret/apt-signing.key` and re-running it -
-clients pick up new keys only with freshly installed debs, so rotate carefully.
+`scripts/gen-signing-key.sh` generates a dedicated keypair in a temporary GnuPG
+home, writes `.secret/apt-signing.key` and `.secret/apt-signing.pub` under the
+gitignored `.secret/` directory, and uploads them when run with `--upload`.
+Rotate by deleting `.secret/apt-signing.key` and re-running it - clients pick
+up new keys only with freshly installed debs, so rotate carefully.
+
+The Pages site URL itself can be overridden for custom domains or owner sites:
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `PAGES_URL` | Full site origin + optional path (overrides `configure-pages` detection) | `https://download.example.com` or `https://download.example.com/clients` |
+| `PAGES_BASEURL` | Site base path override; `/` means the site is served from the origin root | `/clients` or `/` |
+
+`APT_REPO_URL` always wins when set; otherwise the deb postinst derives the
+repository URL as `repo/` under this site URL.
 
 ## Asset Branding
 
@@ -168,8 +199,9 @@ Only include the files you want to override; missing ones will keep the upstream
 
 | Input | Description | Default |
 |-------|-------------|---------|
-| `rustdesk_ref` | RustDesk tag, branch, or commit to build | `1.4.7` |
+| `rustdesk_ref` | RustDesk tag, branch, or commit to build (required; resolved and validated in the preflight job) | no default |
 | `publish_release` | Create/update a GitHub Release | `true` |
+| `allow_unsigned_updates` | Allow a release when update signing is not configured | `false` |
 | `release_tag` | Custom release tag (auto-generated if empty) | `""` |
 | `prerelease` | Mark release as prerelease | `false` |
 | `use_github_runners` | Use GitHub-hosted runners instead of self-hosted runners | `true` |
@@ -178,8 +210,15 @@ Only include the files you want to override; missing ones will keep the upstream
 | `build_macos_x64` | Build macOS x64 (Intel) package | `false` |
 | `build_macos_arm64` | Build macOS ARM64 (Apple Silicon) package | `false` |
 | `build_android` | Build Android packages | `false` |
-| `website_url` | Override the website URL for this run | falls back to `vars.WEBSITE_URL` or `https://greensec.de` |
-| `privacy_url` | Override the privacy policy URL for this run | falls back to `vars.PRIVACY_URL` or `https://greensec.de/datenschutz` |
+
+The website and privacy URLs come from the `WEBSITE_URL` / `PRIVACY_URL`
+repository variables (falling back to `https://rustdesk.com` and
+`https://rustdesk.com/privacy.html`) - they are not per-run inputs.
+
+A run with `publish_release: false` never touches releases, issues, or Pages;
+it is the safe way to validate a build or a new upstream ref. Releases are
+created automatically for the latest upstream tag by `upstream-monitor.yml`
+(draft and prerelease upstream tags are skipped as unstable).
 
 ## Build Environments
 
@@ -190,6 +229,19 @@ Only include the files you want to override; missing ones will keep the upstream
 
 See `BUILD.md` for detailed macOS runner setup instructions.
 
+## Signing status of built packages
+
+- **Windows**: `.exe` and `.msi` artifacts are not Authenticode-signed. Windows
+  SmartScreen will show an "unknown publisher" warning on first launch. This is
+  expected for unsigned builds.
+- **Android**: APKs are signed with the upstream debug key - sideloading works,
+  but they are not release-signed for store distribution.
+- **Linux / macOS**: package-level signatures are not applied; integrity of
+  delivered files is covered by the signed `rustdesk-update.json` metadata used
+  for in-app updates and by the GPG-signed APT repository.
+
 ## License
 
-This builder tooling follows the same license terms as the upstream [RustDesk](https://github.com/rustdesk/rustdesk) project.
+This builder tooling is distributed under the GNU Affero General Public License
+v3, matching the upstream [RustDesk](https://github.com/rustdesk/rustdesk)
+project. See [LICENSE](LICENSE).

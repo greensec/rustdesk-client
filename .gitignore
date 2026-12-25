@@ -1,2 +1,6 @@
 .secret/
 __pycache__/
+.ruff_cache/
+docs/_site/
+docs/.jekyll-cache/
+vendor/bundle/

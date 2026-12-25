@@ -3,20 +3,10 @@ layout: default
 title: Download
 ---
 
-<script>
-window.RUSTDESK_CONFIG = {
-  encoded_string: "{{ site.data.config.encoded_string | escape }}",
-  id_server: "{{ site.data.config.id_server | escape }}",
-  relay_server: "{{ site.data.config.relay_server | escape }}",
-  api_server: "{{ site.data.config.api_server | escape }}",
-  key: "{{ site.data.config.key | escape }}"
-};
-</script>
-
 <header class="site-header">
   <div class="container">
     <div class="header-top">
-      <h1>{{ site.data.config.client_name | default: site.title }}</h1>
+      <h1>{{ site.data.config.client_name | default: site.title | escape }}</h1>
       <div class="lang-selector" aria-label="Language selection">
         <button class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
         <button class="lang-btn" data-lang="de" aria-pressed="false">DE</button>
@@ -56,12 +46,15 @@ window.RUSTDESK_CONFIG = {
         {% if site.data.release.assets.linux.size > 0 %}
         <ul>
           {% for asset in site.data.release.assets.linux %}
-          <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+          <li><a class="download-link" href="{{ asset.url | escape }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name | escape }}</a></li>
           {% endfor %}
         </ul>
+        {% assign deb_assets = site.data.release.assets.linux | where_exp: "a", "a.name contains '.deb'" %}
+        {% if deb_assets.size > 0 and site.data.config.apt_enabled %}
         <div class="note">
-          <span data-i18n="linux.aptNote">The .deb package automatically registers our APT repository, so future updates arrive through <code>apt upgrade</code>.</span>
+          <span data-i18n-html="linux.aptNote">The .deb package automatically registers our APT repository, so future updates arrive through <code>apt upgrade</code>.</span>
         </div>
+        {% endif %}
         {% else %}
         <p class="no-build" data-i18n="noBuild.linux">No Linux builds available yet.</p>
         {% endif %}
@@ -79,7 +72,7 @@ window.RUSTDESK_CONFIG = {
           {% if site.data.release.assets.windows.size > 0 %}
           <ul>
             {% for asset in site.data.release.assets.windows %}
-            <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+            <li><a class="download-link" href="{{ asset.url | escape }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name | escape }}</a></li>
             {% endfor %}
           </ul>
           {% else %}
@@ -98,7 +91,7 @@ window.RUSTDESK_CONFIG = {
           {% if macos_assets.size > 0 %}
           <ul>
             {% for asset in macos_assets %}
-            <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+            <li><a class="download-link" href="{{ asset.url | escape }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name | escape }}</a></li>
             {% endfor %}
           </ul>
           {% else %}
@@ -107,10 +100,10 @@ window.RUSTDESK_CONFIG = {
           {% if macos_x64.url != "" or macos_arm64.url != "" %}
           <ul>
             {% if macos_x64.url != "" %}
-            <li><a class="download-link" href="{{ macos_x64.url }}" download data-asset-name="{{ macos_x64.name | escape }}">{{ macos_x64.name }}</a></li>
+            <li><a class="download-link" href="{{ macos_x64.url | escape }}" download data-asset-name="{{ macos_x64.name | escape }}">{{ macos_x64.name | escape }}</a></li>
             {% endif %}
             {% if macos_arm64.url != "" %}
-            <li><a class="download-link" href="{{ macos_arm64.url }}" download data-asset-name="{{ macos_arm64.name | escape }}">{{ macos_arm64.name }}</a></li>
+            <li><a class="download-link" href="{{ macos_arm64.url | escape }}" download data-asset-name="{{ macos_arm64.name | escape }}">{{ macos_arm64.name | escape }}</a></li>
             {% endif %}
           </ul>
           <div class="note">
@@ -135,7 +128,7 @@ window.RUSTDESK_CONFIG = {
         {% if android_assets.size > 0 %}
         <ul>
           {% for asset in android_assets %}
-          <li><a class="download-link" href="{{ asset.url }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name }}</a></li>
+          <li><a class="download-link" href="{{ asset.url | escape }}" download data-asset-name="{{ asset.name | escape }}">{{ asset.name | escape }}</a></li>
           {% endfor %}
         </ul>
         {% else %}
@@ -146,16 +139,16 @@ window.RUSTDESK_CONFIG = {
         {% if android_arm64.url != "" or android_arm32.url != "" or android_x64.url != "" or android_universal.url != "" %}
         <ul>
           {% if android_arm64.url != "" %}
-          <li><a class="download-link" href="{{ android_arm64.url }}" download data-asset-name="{{ android_arm64.name | escape }}">{{ android_arm64.name }}</a></li>
+          <li><a class="download-link" href="{{ android_arm64.url | escape }}" download data-asset-name="{{ android_arm64.name | escape }}">{{ android_arm64.name | escape }}</a></li>
           {% endif %}
           {% if android_arm32.url != "" %}
-          <li><a class="download-link" href="{{ android_arm32.url }}" download data-asset-name="{{ android_arm32.name | escape }}">{{ android_arm32.name }}</a></li>
+          <li><a class="download-link" href="{{ android_arm32.url | escape }}" download data-asset-name="{{ android_arm32.name | escape }}">{{ android_arm32.name | escape }}</a></li>
           {% endif %}
           {% if android_x64.url != "" %}
-          <li><a class="download-link" href="{{ android_x64.url }}" download data-asset-name="{{ android_x64.name | escape }}">{{ android_x64.name }}</a></li>
+          <li><a class="download-link" href="{{ android_x64.url | escape }}" download data-asset-name="{{ android_x64.name | escape }}">{{ android_x64.name | escape }}</a></li>
           {% endif %}
           {% if android_universal.url != "" %}
-          <li><a class="download-link" href="{{ android_universal.url }}" download data-asset-name="{{ android_universal.name | escape }}">{{ android_universal.name }}</a></li>
+          <li><a class="download-link" href="{{ android_universal.url | escape }}" download data-asset-name="{{ android_universal.name | escape }}">{{ android_universal.name | escape }}</a></li>
           {% endif %}
         </ul>
         <div class="note">
@@ -212,7 +205,7 @@ window.RUSTDESK_CONFIG = {
       <div class="mt-2">
         <p class="config-help" data-i18n-html="config.copyHelp">Copy this configuration string and paste it into RustDesk via <strong>Settings → Network → ID/Relay Server → <i class="ti ti-clipboard"></i> (Import Server Config)</strong>:</p>
         <div class="config-string-row">
-          <textarea class="config-string" id="config-string" aria-label="Encoded RustDesk server configuration" data-i18n-aria-label="config.textareaAria" readonly>{{ site.data.config.encoded_string }}</textarea>
+          <textarea class="config-string" id="config-string" aria-label="Encoded RustDesk server configuration" data-i18n-aria-label="config.textareaAria" readonly>{{ site.data.config.encoded_string | escape }}</textarea>
           <button class="btn btn-copy-inline" data-copy="#config-string"><i class="ti ti-copy"></i> <span data-i18n="config.copyButton">Copy configuration</span></button>
         </div>
       </div>
@@ -231,20 +224,20 @@ window.RUSTDESK_CONFIG = {
         <ol>
           <li data-i18n-html="manual.manualStep1">Open RustDesk → <strong>ID/Relay Server</strong> settings (see Quick Import).</li>
           <li class="config-item"><strong data-i18n="config.idServer">ID server</strong>:
-            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.id_server | default: '—' }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy ID server"><i class="ti ti-copy"></i></button></span>
+            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.id_server | default: '—' | escape }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy ID server"><i class="ti ti-copy"></i></button></span>
           </li>
           {% if site.data.config.relay_server != "" %}
           <li class="config-item"><strong data-i18n="config.relayServer">Relay server</strong>:
-            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.relay_server }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy relay server"><i class="ti ti-copy"></i></button></span>
+            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.relay_server | escape }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy relay server"><i class="ti ti-copy"></i></button></span>
           </li>
           {% endif %}
           {% if site.data.config.api_server != "" %}
           <li class="config-item"><strong data-i18n="config.apiServer">API server</strong>:
-            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.api_server }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy API server"><i class="ti ti-copy"></i></button></span>
+            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.api_server | escape }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy API server"><i class="ti ti-copy"></i></button></span>
           </li>
           {% endif %}
           <li class="config-item"><strong data-i18n="config.key">Key</strong>:
-            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.key | default: '—' }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy key"><i class="ti ti-copy"></i></button></span>
+            <span class="config-field"><input type="text" class="config-value" value="{{ site.data.config.key | default: '—' | escape }}" readonly><button class="btn btn-copy" data-copy-prev="" type="button" aria-label="Copy key"><i class="ti ti-copy"></i></button></span>
           </li>
           <li data-i18n-html="manual.manualStepApply">Click <strong>Apply</strong> or <strong>OK</strong> to save.</li>
         </ol>
@@ -253,16 +246,16 @@ window.RUSTDESK_CONFIG = {
       <div class="client-preview">
         <img src="assets/img/rustdesk_client.png" alt="RustDesk Client">
         {% if site.data.config.id_server != "" %}
-        <span class="overlay overlay-id-server">{{ site.data.config.id_server }}</span>
+        <span class="overlay overlay-id-server">{{ site.data.config.id_server | escape }}</span>
         {% endif %}
         {% if site.data.config.relay_server != "" %}
-        <span class="overlay overlay-relay-server">{{ site.data.config.relay_server }}</span>
+        <span class="overlay overlay-relay-server">{{ site.data.config.relay_server | escape }}</span>
         {% endif %}
         {% if site.data.config.api_server != "" %}
-        <span class="overlay overlay-api-server">{{ site.data.config.api_server }}</span>
+        <span class="overlay overlay-api-server">{{ site.data.config.api_server | escape }}</span>
         {% endif %}
         {% if site.data.config.key != "" %}
-        <span class="overlay overlay-key">{{ site.data.config.key }}</span>
+        <span class="overlay overlay-key">{{ site.data.config.key | escape }}</span>
         {% endif %}
       </div>
     </div>
@@ -318,9 +311,9 @@ window.RUSTDESK_CONFIG = {
 <footer class="site-footer">
   <div class="container">
     <p>{% if site.data.release.tag != "" %}
-    <span data-i18n="footer.latestBuild">Latest build</span>: <a href="https://github.com/greensec/rustdesk-client/releases/tag/{{ site.data.release.tag }}" target="_blank" rel="noopener"><code>{{ site.data.release.tag }}</code></a>{% if site.data.release.prerelease %} <span data-i18n="footer.prerelease">(pre-release)</span>{% endif %} |
+    <span data-i18n="footer.latestBuild">Latest build</span>: <a href="{{ site.data.release.url | escape }}" target="_blank" rel="noopener"><code>{{ site.data.release.tag | escape }}</code></a>{% if site.data.release.prerelease %} <span data-i18n="footer.prerelease">(pre-release)</span>{% endif %} |
     {% endif %}
-    {% if site.data.config.imprint_url != "" %}<a href="{{ site.data.config.imprint_url }}" target="_blank" data-i18n-html="footer.impress">Legal notice</a>{% endif %}
+    {% if site.data.config.imprint_url != "" %}<a href="{{ site.data.config.imprint_url | escape }}" target="_blank" data-i18n-html="footer.impress">Legal notice</a>{% endif %}
     </p>
   </div>
 </footer>
