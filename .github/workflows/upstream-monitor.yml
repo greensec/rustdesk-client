@@ -6,24 +6,24 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write
   contents: read
 
 jobs:
   check-and-trigger:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
     steps:
       - name: Check latest stable upstream RustDesk release
         id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # /releases/latest only returns the newest non-draft, non-prerelease
           # release, so the moving "nightly" prerelease tag is never selected.
-          latest_tag=$(curl -sL \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ github.token }}" \
-            "https://api.github.com/repos/rustdesk/rustdesk/releases/latest" | \
-            jq -r '.tag_name // empty')
+          latest_tag="$(gh api repos/rustdesk/rustdesk/releases/latest --jq '.tag_name // empty')"
           if [[ ! "$latest_tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Latest upstream release is not a stable semver tag: ${latest_tag:-<none>}" >&2
             exit 1
@@ -36,24 +36,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -z "$UPSTREAM_TAG" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "Upstream tag was not resolved" >&2
+            exit 1
           fi
-          # A draft or prerelease under this tag never reaches
-          # /releases/latest, so it must not block a fresh build.
-          stable_state=$(gh release view "$UPSTREAM_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,isPrerelease \
-            --jq 'if .isDraft or .isPrerelease then "unstable" else "stable" end' \
-            2>/dev/null || echo "missing")
+
+          release_json="$(mktemp)"
+          lookup_log="$(mktemp)"
+          if gh api "repos/$TARGET_REPO/releases/tags/$UPSTREAM_TAG" >"$release_json" 2>"$lookup_log"; then
+            stable_state="$(jq -r 'if .draft or .prerelease then "unstable" else "stable" end' "$release_json")"
+          elif grep -qi 'not found\|404' "$lookup_log"; then
+            stable_state="missing"
+          else
+            cat "$lookup_log" >&2
+            echo "Unable to check whether release $UPSTREAM_TAG exists" >&2
+            exit 1
+          fi
+
           if [ "$stable_state" = "stable" ]; then
             echo "Release $UPSTREAM_TAG already exists, nothing to do."
             echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$stable_state" = "unstable" ]; then
+            echo "Release $UPSTREAM_TAG exists only as a draft or prerelease; building a stable release."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           else
-            echo "No stable release for $UPSTREAM_TAG yet ($stable_state)."
+            echo "No release for $UPSTREAM_TAG yet."
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -61,16 +71,19 @@ jobs:
         if: steps.local.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
-          echo "New stable upstream release detected: ${{ steps.upstream.outputs.tag }}"
+          echo "New stable upstream release detected: $UPSTREAM_TAG"
 
           # The release tag must stay a strict X.Y.Z version: the client's
           # update check derives the version from the release tag name.
           gh workflow run build.yml \
-            --repo "${{ github.repository }}" \
-            -f rustdesk_ref="${{ steps.upstream.outputs.tag }}" \
+            --repo "$TARGET_REPO" \
+            -f rustdesk_ref="$UPSTREAM_TAG" \
             -f publish_release=true \
+            -f allow_unsigned_updates=false \
             -f prerelease=false \
             -f use_github_runners=true \
             -f build_linux=true \
@@ -78,4 +91,4 @@ jobs:
             -f build_macos_x64=false \
             -f build_macos_arm64=false \
             -f build_android=false \
-            -f release_tag="${{ steps.upstream.outputs.tag }}"
+            -f release_tag="$UPSTREAM_TAG"
